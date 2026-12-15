@@ -93,6 +93,8 @@ export class BotBrain {
           this._nextThinkTick = game.tickCount + this.thinkTicks(game, 3, 6);
           return kick;
         }
+        const push = this.tryPushBlock(game, me, tx, ty, union);
+        if (push) return push;
       }
       if (this._intentPause > 0) {
         this._intentPause--;
@@ -291,6 +293,44 @@ export class BotBrain {
     }
     // 到位后主动顶向水泡，游戏引擎会执行踢泡。
     return { dirs: [best.direction], place: false, use: false };
+  }
+
+  // 推动 X 木箱封堵敌人的预测路线；保留足够长的按压时间让引擎完成推箱动作。
+  tryPushBlock(game, me, tx, ty, danger) {
+    const enemies = [...game.players.values()].filter(
+      (p) => p.id !== this.id && p.alive && !p.trapped,
+    );
+    if (!enemies.length || me.mount) return null;
+    let best = null;
+    let bestScore = 2.5;
+    for (const [dx, dy] of DIRS4) {
+      const cx = tx + dx;
+      const cy = ty + dy;
+      if (game.grid[cy]?.[cx] !== 4) continue; // CRATE：只推动 X 纹木箱
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (!this.walkable(game, nx, ny) || danger.has(key(nx, ny))) continue;
+      if (game.items.some((it) => it.x === nx && it.y === ny)) continue;
+      if ([...game.players.values()].some((p) => p.id !== this.id && p.alive && tile(p.x) === nx && tile(p.y) === ny)) continue;
+      let score = 0;
+      for (const enemy of enemies) {
+        const route = [[tile(enemy.x), tile(enemy.y)], ...this.predictEnemy(enemy, game)];
+        for (let i = 0; i < route.length; i++) {
+          const [ex, ey] = route[i];
+          const d = Math.abs(ex - nx) + Math.abs(ey - ny);
+          if (d <= 1) score = Math.max(score, 7 - d + (i === 0 ? 0 : 1));
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = dx > 0 ? 'right' : dx < 0 ? 'left' : dy > 0 ? 'down' : 'up';
+      }
+    }
+    if (!best) return null;
+    const hold = this.thinkTicks(game, 13, 18);
+    this._lastDirs = [best];
+    this._nextThinkTick = game.tickCount + hold;
+    return { dirs: [best], place: false, use: false };
   }
 
   findObjective(game, me, tx, ty, danger) {
