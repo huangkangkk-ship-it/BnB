@@ -315,7 +315,7 @@ export class BotBrain {
         const secondFlame = computeFlameCells(game.grid, cx, cy, me.range);
         const combined = new Set([...chainFlame, ...secondFlame]);
         const escapeAvoid = new Set([...existingDanger, ...combined]);
-        const exit = this.bfs(game, cx, cy, () => false,
+        const exit = this.bfs(game, cx, cy, () => true,
           { avoid: escapeAvoid, blocked: new Set([key(cx, cy)]), maxDepth: 16 });
         if (!exit || !exit.length) continue;
         const comboTicks = (approach.length + exit.length) * (TILE / Math.max(1, game.effSpeed(me)) / DT);
