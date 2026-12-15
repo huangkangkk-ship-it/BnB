@@ -86,6 +86,14 @@ export class BotBrain {
     } else if (this.path.length === 0) {
       // 非紧急决策按 4–9 tick 的节奏思考（约 0.13–0.30 秒）；
       // 目标路径走完后偶尔短暂停顿，避免每帧重新选目标造成“机器抖动”。
+      if (!union.has(k)) {
+        const kick = this.tryKickAttack(game, me, tx, ty, union);
+        if (kick) {
+          this._lastDirs = kick.dirs ?? [];
+          this._nextThinkTick = game.tickCount + this.thinkTicks(game, 3, 6);
+          return kick;
+        }
+      }
       if (this._intentPause > 0) {
         this._intentPause--;
         return { dirs: [], place: false, use: false };
@@ -165,7 +173,28 @@ export class BotBrain {
     );
     const nearSoft = DIRS4.some(([dx, dy]) => isSoft(game.grid[ty + dy]?.[tx + dx]));
     const ownFlameCells = computeFlameCells(game.grid, tx, ty, me.range);
-    const ownFlame = new Set(ownFlameCells.map(([x, y]) => key(x, y)));
+    // 预演连锁：本次火焰触及的水泡会立即爆炸，继续扩展其火焰覆盖。
+    const chainFlame = new Set(ownFlameCells.map(([x, y]) => key(x, y)));
+    const chainQueue = [];
+    const chainedIds = new Set();
+    for (const [x, y] of ownFlameCells) {
+      const b = game.bombAt(x, y);
+      if (b && !chainedIds.has(b.id)) {
+        chainedIds.add(b.id);
+        chainQueue.push(b);
+      }
+    }
+    while (chainQueue.length) {
+      const chained = chainQueue.shift();
+      for (const [x, y] of computeFlameCells(game.grid, chained.tx, chained.ty, chained.range)) {
+        chainFlame.add(key(x, y));
+        const next = game.bombAt(x, y);
+        if (next && !chainedIds.has(next.id)) {
+          chainedIds.add(next.id);
+          chainQueue.push(next);
+        }
+      }
+    }
     let predictedHit = false;
     let pressure = 0;
     for (const enemy of enemies) {
@@ -173,13 +202,13 @@ export class BotBrain {
       const now = [tile(enemy.x), tile(enemy.y)];
       for (let i = 0; i < predicted.length; i++) {
         const [ex, ey] = predicted[i];
-        if (ownFlame.has(key(ex, ey))) {
+        if (chainFlame.has(key(ex, ey))) {
           predictedHit = true;
           pressure += i === 0 ? 3 : 2;
           break;
         }
       }
-      if (ownFlame.has(key(now[0], now[1]))) {
+      if (chainFlame.has(key(now[0], now[1]))) {
         predictedHit = true;
         pressure += 2;
       }
@@ -187,7 +216,7 @@ export class BotBrain {
     // 不为无目标的空放泡浪费资源；贴软块发育仍然允许。
     if (!nearSoft && !predictedHit) return null;
 
-    const soft = new Set([...flame, ...ownFlame]);
+    const soft = new Set([...flame, ...chainFlame]);
     const escape = this.bfs(game, tx, ty,
       (x, y) => !soft.has(key(x, y)) && !boom.has(key(x, y)),
       { avoid: boom, blocked: new Set([key(tx, ty)]) });
@@ -207,6 +236,61 @@ export class BotBrain {
       return { dirs: this.followPath(me), place: false, use: true };
     }
     return { dirs: this.followPath(me), place: true };
+  }
+
+  // 踢泡战术：绕到水泡反方向，再把泡踢向敌人的当前/预测路线。
+  tryKickAttack(game, me, tx, ty, danger) {
+    if (!me.kick || me.mount) return null;
+    const enemies = [...game.players.values()].filter(
+      (p) => p.id !== this.id && p.alive && !p.trapped,
+    );
+    if (!enemies.length) return null;
+    let best = null;
+    let bestScore = -Infinity;
+    for (const b of game.bombs.values()) {
+      if (b.slide) continue;
+      for (const [dx, dy] of DIRS4) {
+        const behindX = b.tx - dx;
+        const behindY = b.ty - dy;
+        if (!this.walkable(game, behindX, behindY) || danger.has(key(behindX, behindY))) continue;
+        let laneHit = false;
+        let laneDistance = Infinity;
+        for (const enemy of enemies) {
+          const targets = [[tile(enemy.x), tile(enemy.y)], ...this.predictEnemy(enemy, game)];
+          for (const [ex, ey] of targets) {
+            const aligned = dx !== 0 ? ey === b.ty && (ex - b.tx) * dx > 0
+              : ex === b.tx && (ey - b.ty) * dy > 0;
+            if (!aligned) continue;
+            const dist = Math.abs(ex - b.tx) + Math.abs(ey - b.ty);
+            if (dist < laneDistance) laneDistance = dist;
+            // 只把确实朝敌人方向且中间没有障碍的踢泡当作攻击。
+            let clear = true;
+            for (let n = 1; n < dist; n++) {
+              const x = b.tx + dx * n;
+              const y = b.ty + dy * n;
+              if (game.grid[y]?.[x] !== EMPTY || game.bombAt(x, y)) { clear = false; break; }
+            }
+            if (clear) laneHit = true;
+          }
+        }
+        if (!laneHit) continue;
+        const path = this.bfs(game, tx, ty, (x, y) => x === behindX && y === behindY, { avoid: danger });
+        if (!path) continue;
+        const score = 12 - path.length - laneDistance * 0.2;
+        if (score > bestScore) {
+          bestScore = score;
+          best = { path, direction: dx > 0 ? 'right' : dx < 0 ? 'left' : dy > 0 ? 'down' : 'up' };
+        }
+      }
+    }
+    if (!best) return null;
+    if (best.path.length) {
+      this.path = best.path;
+      this.escape = false;
+      return { dirs: this.followPath(me), place: false, use: false };
+    }
+    // 到位后主动顶向水泡，游戏引擎会执行踢泡。
+    return { dirs: [best.direction], place: false, use: false };
   }
 
   findObjective(game, me, tx, ty, danger) {
