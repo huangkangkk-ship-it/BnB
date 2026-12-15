@@ -86,8 +86,11 @@ export class BotBrain {
     } else if (this.path.length === 0) {
       // 非紧急决策按 4–9 tick 的节奏思考（约 0.13–0.30 秒）；
       // 目标路径走完后偶尔短暂停顿，避免每帧重新选目标造成“机器抖动”。
+      if (this._intentPause > 0) {
+        this._intentPause--;
+        return { dirs: [], place: false, use: false };
+      }
       if (game.tickCount < this._nextThinkTick) {
-        if (this._intentPause > 0) this._intentPause--;
         return { dirs: this._lastDirs, place: false, use: false };
       }
       const placed = this.tryPlace(game, me, tx, ty, flame, boom);
