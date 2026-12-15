@@ -35,13 +35,16 @@ export class BotBrain {
     this.stuck = 0;
     this.escape = false; // 当前路径是否为逃生路径（逃生路径允许穿过未来火焰格）
     this._wp = null;     // followPath 正在走向的路径点标识
+    this._nextThinkTick = 0; // 下一次主动战术决策时间（游戏 tick）
+    this._intentPause = 0;   // 到达目标后的短暂停顿，避免机械地连续变向
+    this._lastDirs = [];     // 保留上一帧方向，减少无意义的抖动
   }
 
   // 返回 {dirs: [...], place: boolean, use: boolean}
   decide(game) {
     const me = game.players.get(this.id);
     if (!me || !me.alive) return { dirs: [], place: false, use: false };
-    // 被困时有针就自救
+    // 被困时立即自救，不受拟人化思考延迟影响
     if (me.trapped) return { dirs: [], place: false, use: me.inv.needle > 0 };
     const tx = tile(me.x);
     const ty = tile(me.y);
@@ -75,19 +78,45 @@ export class BotBrain {
     // 每 tick 按当前格重算会让路径点在格子边界处提前切换，导致斜切拐弯卡进砖块
     const invalid = this.pathInvalid(game, union, boom);
     if (invalid || (union.has(k) && this.path.length === 0)) {
+      // 危险处理是即时反应：绝不为了“像人”而延迟躲避
       this.path = this.bfs(game, tx, ty, (x, y) => !union.has(key(x, y)), { avoid: boom })
         ?? this.randomStep(game, tx, ty, union);
       this.escape = true;
+      this._intentPause = 0;
     } else if (this.path.length === 0) {
+      // 非紧急决策按 4–9 tick 的节奏思考（约 0.13–0.30 秒）；
+      // 目标路径走完后偶尔短暂停顿，避免每帧重新选目标造成“机器抖动”。
+      if (game.tickCount < this._nextThinkTick) {
+        if (this._intentPause > 0) this._intentPause--;
+        return { dirs: this._lastDirs, place: false, use: false };
+      }
       const placed = this.tryPlace(game, me, tx, ty, flame, boom);
-      if (placed) return placed;
-      // 目标寻路失败时也随意挪一步，避免呆站
+      if (placed) {
+        this._nextThinkTick = game.tickCount + this.thinkTicks(game, 3, 6);
+        this._lastDirs = placed.dirs ?? [];
+        return placed;
+      }
+      // 目标寻路失败时也尝试探索，但不盲目反复随机改向
       this.path = this.findObjective(game, me, tx, ty, union)
-        ?? this.randomStep(game, tx, ty, new Set())
+        ?? this.randomStep(game, tx, ty, union)
         ?? [];
       this.escape = false;
+      this._nextThinkTick = game.tickCount + this.thinkTicks(game, 4, 9);
+      this._intentPause = this.path.length ? 0 : this.thinkTicks(game, 2, 5);
     }
-    return { dirs: this.followPath(me), place: false };
+    const dirs = this.followPath(me);
+    this._lastDirs = dirs;
+    return { dirs, place: false, use: false };
+  }
+
+  // 使用游戏自身随机源（若有），便于保持引擎随机行为一致；不引入额外依赖。
+  random(game) {
+    const rng = typeof game.random === 'function' ? game.random : Math.random;
+    return rng();
+  }
+
+  thinkTicks(game, min, max) {
+    return min + Math.floor(this.random(game) * (max - min + 1));
   }
 
   // 路径是否失效：终点必须仍是安全格；途经格不能踩正爆炸的火焰、不能被新水泡堵住；
@@ -145,9 +174,12 @@ export class BotBrain {
     const itemGoal = (x, y) => items.some((it) => it.x === x && it.y === y);
     const enemyGoal = (x, y) => enemies.some((e) => tile(e.x) === x && tile(e.y) === y);
     const softGoal = (x, y) => DIRS4.some(([dx, dy]) => isSoft(game.grid[y + dy]?.[x + dx]));
-    // 基础 25% 概率主动追人，随回合推进越来越激进（配合回合时限促使对局收敛）
-    const chase = Math.min(0.25 + (game.tickCount / ROUND_TICKS) * 0.5, 0.75);
-    const tries = Math.random() < chase && enemies.length
+    // 追击倾向随回合推进上升，但仍会优先考虑道具与可破坏软块；
+    // 使用游戏随机源，避免同一局内 Bot 的决策节奏完全固定。
+    const progress = Math.max(0, Math.min(1, game.tickCount / ROUND_TICKS));
+    const chase = Math.min(0.18 + progress * 0.52, 0.70);
+    const pursue = enemies.length > 0 && this.random(game) < chase;
+    const tries = pursue
       ? [enemyGoal, itemGoal, softGoal]
       : [itemGoal, softGoal, enemyGoal];
     for (const goal of tries) {
@@ -164,7 +196,7 @@ export class BotBrain {
       const y = ty + dy;
       if (this.walkable(game, x, y) && !danger.has(key(x, y))) options.push([x, y]);
     }
-    return options.length ? [options[Math.floor(Math.random() * options.length)]] : [];
+    return options.length ? [options[Math.floor(this.random(game) * options.length)]] : [];
   }
 
   walkable(game, x, y) {
