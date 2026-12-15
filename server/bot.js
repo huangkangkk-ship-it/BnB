@@ -63,6 +63,19 @@ export class BotBrain {
       }
     }
 
+    // 绿乌龟是全游戏最慢坐骑（速度 84），而坐骑可替玩家挡一次火焰。
+    // 真人通常会主动牺牲这只慢乌龟：在脚下放泡并留在原地，让火焰烧掉坐骑，
+    // 利用坐骑消失后的短暂无敌脱身。只在脚下无泡、当前格安全且有可用泡泡时执行。
+    if (me.mount === 'turtle' && !game.bombAt(tx, ty) && !union.has(k)) {
+      let owned = 0;
+      for (const b of game.bombs.values()) if (b.ownerId === this.id) owned++;
+      if (owned < me.maxBombs) {
+        this.path = [];
+        this.escape = false;
+        return { dirs: [], place: true, use: false };
+      }
+    }
+
     // 卡死检测：长时间没挪动就清空路径重新决策
     if (Math.abs(me.x - this.lastX) < 1 && Math.abs(me.y - this.lastY) < 1) this.stuck++;
     else this.stuck = 0;
@@ -90,7 +103,7 @@ export class BotBrain {
         const kick = this.tryKickAttack(game, me, tx, ty, union);
         if (kick) {
           this._lastDirs = kick.dirs ?? [];
-          this._nextThinkTick = game.tickCount + this.thinkTicks(game, 3, 6);
+          this._nextThinkTick = game.tickCount + this.thinkTicks(game, 2, 4);
           return kick;
         }
         const push = this.tryPushBlock(game, me, tx, ty, union);
@@ -114,7 +127,7 @@ export class BotBrain {
         ?? this.randomStep(game, tx, ty, union)
         ?? [];
       this.escape = false;
-      this._nextThinkTick = game.tickCount + this.thinkTicks(game, 4, 9);
+      this._nextThinkTick = game.tickCount + this.thinkTicks(game, 3, 6);
       this._intentPause = this.path.length ? 0 : this.thinkTicks(game, 2, 5);
     }
     const dirs = this.followPath(me);
@@ -174,6 +187,11 @@ export class BotBrain {
       (p) => p.id !== this.id && p.alive && !p.trapped,
     );
     const nearSoft = DIRS4.some(([dx, dy]) => isSoft(game.grid[ty + dy]?.[tx + dx]));
+    // 更积极地争夺近距离主动权：敌人进入 5 格内时，即使旁边没有软块，
+    // 也允许在有安全退路的前提下布泡施压；不突破角色自身的泡泡上限。
+    const nearEnemy = enemies.some((enemy) =>
+      Math.abs(tile(enemy.x) - tx) + Math.abs(tile(enemy.y) - ty) <= 5
+    );
     const ownFlameCells = computeFlameCells(game.grid, tx, ty, me.range);
     // 预演连锁：本次火焰触及的水泡会立即爆炸，继续扩展其火焰覆盖。
     const chainFlame = new Set(ownFlameCells.map(([x, y]) => key(x, y)));
@@ -215,8 +233,9 @@ export class BotBrain {
         pressure += 2;
       }
     }
-    // 不为无目标的空放泡浪费资源；贴软块发育仍然允许。
-    if (!nearSoft && !predictedHit) return null;
+    // 进攻策略：贴软块时持续开路；敌人靠近时主动布泡压迫；
+    // 有明确命中机会时优先攻击。远离敌人且没有软块时仍不做纯随机空放。
+    if (!nearSoft && !predictedHit && !nearEnemy) return null;
 
     const soft = new Set([...flame, ...chainFlame]);
     const escape = this.bfs(game, tx, ty,
