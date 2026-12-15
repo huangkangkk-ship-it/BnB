@@ -38,6 +38,8 @@ export class BotBrain {
     this._nextThinkTick = 0; // 下一次主动战术决策时间（游戏 tick）
     this._intentPause = 0;   // 到达目标后的短暂停顿，避免机械地连续变向
     this._lastDirs = [];     // 保留上一帧方向，减少无意义的抖动
+    this._turtleSacrifice = null; // 正在等待绿乌龟被自己的水泡炸掉
+    this._combo = null;           // 两泡连锁攻击计划
   }
 
   // 返回 {dirs: [...], place: boolean, use: boolean}
@@ -63,16 +65,65 @@ export class BotBrain {
       }
     }
 
-    // 绿乌龟是全游戏最慢坐骑（速度 84），而坐骑可替玩家挡一次火焰。
-    // 真人通常会主动牺牲这只慢乌龟：在脚下放泡并留在原地，让火焰烧掉坐骑，
-    // 利用坐骑消失后的短暂无敌脱身。只在脚下无泡、当前格安全且有可用泡泡时执行。
+    // 绿乌龟脱身必须真正留在自己放下的水泡上，不能放完就自动寻路逃跑。
+    if (this._turtleSacrifice) {
+      const pending = game.bombAt(this._turtleSacrifice.x, this._turtleSacrifice.y);
+      if (me.mount === 'turtle' && pending && pending.ownerId === this.id) {
+        return { dirs: [], place: false, use: false };
+      }
+      // 坐骑已被火焰消耗，或水泡已不在原位：结束等待状态。
+      this._turtleSacrifice = null;
+    }
+    // 绿乌龟是最慢坐骑；利用坐骑挡一次火焰的规则，主动用自己的泡泡换掉它。
     if (me.mount === 'turtle' && !game.bombAt(tx, ty) && !union.has(k)) {
       let owned = 0;
       for (const b of game.bombs.values()) if (b.ownerId === this.id) owned++;
       if (owned < me.maxBombs) {
         this.path = [];
         this.escape = false;
+        this._turtleSacrifice = { x: tx, y: ty };
         return { dirs: [], place: true, use: false };
+      }
+    }
+
+    // 连锁攻击进行中：先沿预定路线到第二个落泡点，再放第二泡并立即撤离。
+    // 该分支必须早于普通寻路，否则普通危险评估会把“故意经过首泡火线”的路线取消。
+    if (this._combo) {
+      const combo = this._combo;
+      const first = game.bombAt(combo.firstX, combo.firstY);
+      if (!first || first.ownerId !== this.id) {
+        this._combo = null;
+        this.path = [];
+        this.escape = false;
+      } else if (this.path.length) {
+        const blocked = this.path.some(([x, y]) => boom.has(key(x, y)) || game.bombAt(x, y));
+        if (blocked) {
+          this._combo = null;
+          this.path = [];
+          this.escape = false;
+        } else {
+          const dirs = this.followPath(me);
+          this._lastDirs = dirs;
+          return { dirs, place: false, use: false };
+        }
+      } else if (tx === combo.targetX && ty === combo.targetY && !game.bombAt(tx, ty)) {
+        let owned = 0;
+        for (const b of game.bombs.values()) if (b.ownerId === this.id) owned++;
+        if (owned < me.maxBombs) {
+          this.path = combo.escapePath;
+          this.escape = true;
+          this._combo = null;
+          const dirs = this.followPath(me);
+          this._lastDirs = dirs;
+          return { dirs, place: true, use: false };
+        }
+        this._combo = null;
+        this.path = [];
+        this.escape = false;
+      } else {
+        this._combo = null;
+        this.path = [];
+        this.escape = false;
       }
     }
 
@@ -248,6 +299,51 @@ export class BotBrain {
     const progress = Math.max(0, Math.min(1, game.tickCount / ROUND_TICKS));
     const safetyMargin = Math.round((0.8 - progress * 0.18) * TICK_RATE);
     if (distanceTicks + safetyMargin >= BOMB_FUSE_TICKS) return null;
+
+    // 若角色容量允许同时放至少两泡，尝试规划一次真正的连锁爆破：
+    // 第一泡落在当前位置，沿第一泡火线内的可走格到第二落点，第二泡被第一泡引爆，
+    // 然后沿预先验证的安全出口撤离。角色容量只有 1 时不伪造额外泡泡。
+    if (owned + 1 < me.maxBombs && (nearEnemy || predictedHit)) {
+      const existingDanger = new Set([...flame, ...boom]);
+      let bestCombo = null;
+      let bestComboScore = -Infinity;
+      for (const [cx, cy] of ownFlameCells) {
+        if ((cx === tx && cy === ty) || !this.walkable(game, cx, cy)) continue;
+        const approach = this.bfs(game, tx, ty, (x, y) => x === cx && y === cy,
+          { avoid: existingDanger, maxDepth: 12 });
+        if (!approach || !approach.length) continue;
+        const secondFlame = computeFlameCells(game.grid, cx, cy, me.range);
+        const combined = new Set([...chainFlame, ...secondFlame]);
+        const escapeAvoid = new Set([...existingDanger, ...combined]);
+        const exit = this.bfs(game, cx, cy, () => false,
+          { avoid: escapeAvoid, blocked: new Set([key(cx, cy)]), maxDepth: 16 });
+        if (!exit || !exit.length) continue;
+        const comboTicks = (approach.length + exit.length) * (TILE / Math.max(1, game.effSpeed(me)) / DT);
+        if (comboTicks + safetyMargin >= BOMB_FUSE_TICKS) continue;
+        let enemyCoverage = 0;
+        for (const enemy of enemies) {
+          const targets = [[tile(enemy.x), tile(enemy.y)], ...this.predictEnemy(enemy, game)];
+          if (targets.some(([ex, ey]) => combined.has(key(ex, ey)))) enemyCoverage += 1;
+        }
+        const extraCoverage = secondFlame.reduce((n, [x, y]) =>
+          n + (!chainFlame.has(key(x, y)) ? 1 : 0), 0);
+        const score = enemyCoverage * 8 + extraCoverage * 0.15 - approach.length - exit.length * 0.4;
+        if (score > bestComboScore) {
+          bestComboScore = score;
+          bestCombo = { targetX: cx, targetY: cy, approach, exit };
+        }
+      }
+      if (bestCombo) {
+        this.path = bestCombo.approach;
+        this.escape = true;
+        this._combo = {
+          firstX: tx, firstY: ty,
+          targetX: bestCombo.targetX, targetY: bestCombo.targetY,
+          escapePath: bestCombo.exit,
+        };
+        return { dirs: this.followPath(me), place: true, use: false };
+      }
+    }
 
     this.path = escape;
     this.escape = true;
