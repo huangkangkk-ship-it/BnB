@@ -148,7 +148,14 @@ export class BotBrain {
       const p=this.pushPlan;
       const sliding=game.crateSlides?.some(s=>s.fx===p.cx&&s.fy===p.cy);
       const stillThere=game.grid[p.cy]?.[p.cx]===CRATE;
-      if (stillThere && game.tickCount-p.started < 24) {
+      const pushKey=String(p.cx)+','+String(p.cy)+','+p.dir;
+      const pushStarted=me.pushKey===pushKey&&me.pushAcc>0;
+      // 首次靠近箱子时给引擎最多两个 tick 建立 pushKey；未真正接触箱子就及时放弃。
+      if (stillThere && !pushStarted && !sliding && game.tickCount-p.started < 2) {
+        return {dirs:[p.dir],place:false,use:false};
+      }
+      // 只有引擎确认已开始累计长按，才继续保持方向直到箱子启动滑动。
+      if (stillThere && pushStarted && game.tickCount-p.started < 24) {
         return {dirs:[p.dir],place:false,use:false};
       }
       if (sliding) return {dirs:[p.dir],place:false,use:false};
