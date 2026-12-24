@@ -150,13 +150,24 @@ export class BotBrain {
     }
     this.lastPlanTick = game.tickCount;
 
+    // 推箱需要连续按住至少 PUSH_TICKS；不能被下方 4-tick 战术节流打断。
+    // 一旦启动，持续给引擎同一方向，直到箱子滑动完成、源格清空或超时。
     if (this.pushPlan) {
       const p=this.pushPlan;
-      if (game.grid[p.cy]?.[p.cx] === CRATE && game.tickCount-p.started < 30) {
+      const sliding=game.crateSlides?.some(s=>s.fx===p.cx&&s.fy===p.cy);
+      const stillThere=game.grid[p.cy]?.[p.cx]===CRATE;
+      if (stillThere && game.tickCount-p.started < 24) {
         return {dirs:[p.dir],place:false,use:false};
       }
+      if (sliding) return {dirs:[p.dir],place:false,use:false};
       this.pushPlan=null;
     }
+
+    // 规划节流只限制新战术；持续执行中的推箱不受节流影响。
+    if (game.tickCount - this.lastPlanTick < 4) {
+      return { dirs: [], place: false, use: false };
+    }
+    this.lastPlanTick = game.tickCount;
 
     const kickAction = this.chooseKick(game, me, hazards);
     if (kickAction) return kickAction;
@@ -300,7 +311,9 @@ export class BotBrain {
   choosePush(game, me, hazards) {
     const sx=tile(me.x), sy=tile(me.y);
     const enemies=[...game.players.values()].filter(p=>p.id!==this.id&&p.alive&&!p.trapped);
-    let best=null;
+    if (!enemies.length) return null;
+    const candidates=[];
+    // 只考虑靠近敌人、且推向敌人方向的箱子；Bot 可从侧面绕到箱子后方。
     for(let cy=1;cy<ROWS-1;cy++) for(let cx=1;cx<COLS-1;cx++) {
       if(game.grid[cy][cx]!==CRATE) continue;
       for(const d of DIRS) {
@@ -309,80 +322,86 @@ export class BotBrain {
         if(!this.walkable(game,ax,ay,sx,sy)) continue;
         if(nx<0||ny<0||nx>=COLS||ny>=ROWS||game.grid[ny][nx]!==EMPTY
           ||game.bombAt(nx,ny)||game.items.some(it=>it.x===nx&&it.y===ny)
-          ||game.crateSlides?.some(s=>s.tx===nx&&s.ty===ny)) continue;
-        // 只推开挡在自己与敌人直线路径上的 X 箱；不为无意义搬箱浪费时间。
+          ||game.crateSlides?.some(sl=>sl.tx===nx&&sl.ty===ny)) continue;
         const useful=enemies.some(e=>{
           const ex=tile(e.x),ey=tile(e.y);
-          return (ey===sy&&cy===sy&&((sx<cx&&cx<ex&&d.dx===1)||(sx>cx&&cx>ex&&d.dx===-1)))
-            ||(ex===sx&&cx===sx&&((sy<cy&&cy<ey&&d.dy===1)||(sy>cy&&cy>ey&&d.dy===-1)));
+          if(d.dx!==0) return ey===cy && Math.sign(ex-cx)===d.dx
+            && Math.abs(ex-cx)<=5 && Math.abs(sy-cy)<=4;
+          return ex===cx && Math.sign(ey-cy)===d.dy
+            && Math.abs(ey-cy)<=5 && Math.abs(sx-cx)<=4;
         });
         if(!useful) continue;
-        const path=(sx===ax&&sy===ay)?[]:this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===ax&&y===ay,{maxTicks:90});
-        if(!path?.length&& (sx!==ax||sy!==ay)) continue;
         const distance=Math.abs(ax-sx)+Math.abs(ay-sy);
         const enemyDistance=Math.min(...enemies.map(e=>Math.abs(tile(e.x)-cx)+Math.abs(tile(e.y)-cy)));
-        const score=20-distance*1.4-enemyDistance*0.25;
-        if(!best||score>best.score) best={cx,cy,ax,ay,dir:d.dir,path:path||[],score};
+        const rough=24-distance*1.5-enemyDistance*0.6;
+        if(rough>0) candidates.push({cx,cy,ax,ay,dir:d.dir,rough,distance});
       }
     }
-    if(!best||best.score<3) return null;
-    if(best.path.length) {
-      this.path=best.path;
-      this.lastTarget='push-setup';
-      return {dirs:this.follow(me),place:false,use:false};
+    // 先按便宜的几何评分排序，只对最有希望的 4 个箱子做时间寻路。
+    candidates.sort((a,b)=>b.rough-a.rough);
+    for(const c of candidates.slice(0,4)) {
+      const path=(sx===c.ax&&sy===c.ay)?[]:this.findTimedPath(game,me,hazards,
+        (x,y,t)=>t>0&&x===c.ax&&y===c.ay,{maxTicks:75});
+      if(!path?.length&&(sx!==c.ax||sy!==c.ay)) continue;
+      if(path?.length) {
+        this.path=path;
+        this.lastTarget='push-setup';
+        return {dirs:this.follow(me),place:false,use:false};
+      }
+      this.pushPlan={cx:c.cx,cy:c.cy,dir:c.dir,started:game.tickCount};
+      this.lastTarget='push-crate';
+      return {dirs:[c.dir],place:false,use:false};
     }
-    // 持续按住推动方向，满足引擎的原生长按计时；箱子移走后自动结束。
-    this.pushPlan={cx:best.cx,cy:best.cy,dir:best.dir,started:game.tickCount};
-    this.lastTarget='push-crate';
-    return {dirs:[best.dir],place:false,use:false};
+    return null;
   }
 
   chooseKick(game, me, hazards) {
     if (!me.kick || me.mount || game.tickCount - (this.lastKickTick ?? -99999) < 12) return null;
     const sx=tile(me.x), sy=tile(me.y);
-    const enemies=[...game.players.values()].filter(p=>p.id!==this.id&&p.alive&&!p.trapped);
+    const players=[...game.players.values()].filter(p=>p.alive);
+    const enemies=players.filter(p=>p.id!==this.id&&!p.trapped);
     let best=null;
-    for (const bomb of game.bombs.values()) {
-      // 遥控泡不会自行爆炸；只处理短时间内会爆炸的普通泡。
-      if (bomb.remote || bomb.slide || bomb.fuse > Math.round(1.35*TICK_RATE)) continue;
-      const dangerCells=computeFlameCells(game.grid,bomb.tx,bomb.ty,bomb.range);
-      const threatensMe=dangerCells.some(([x,y])=>Math.abs(x-sx)+Math.abs(y-sy)<=1);
-      let chosen=null;
+    // 最近的少量普通泡优先评估，避免每个 Bot 每 tick 对全场炸弹重复寻路。
+    const bombs=[...game.bombs.values()]
+      .filter(b=>!b.remote&&!b.slide&&b.fuse<=Math.round(1.35*TICK_RATE))
+      .sort((a,b)=>(Math.abs(a.tx-sx)+Math.abs(a.ty-sy))-(Math.abs(b.tx-sx)+Math.abs(b.ty-sy)))
+      .slice(0,5);
+    for (const bomb of bombs) {
       for (const d of DIRS) {
         const ax=bomb.tx-d.dx, ay=bomb.ty-d.dy;
         if (!this.walkable(game,ax,ay,sx,sy)) continue;
-        // 踢泡后沿直线滑行；目标方向必须有足够空格，且不能直接撞入己方或敌方角色。
-        let travel=0, hitEnemy=false;
+        // 与引擎 updateBombSlides 保持一致：水泡遇到角色时停在角色前一格。
+        let stopX=bomb.tx, stopY=bomb.ty, travel=0;
         for(let n=1;n<=4;n++) {
           const tx=bomb.tx+d.dx*n, ty=bomb.ty+d.dy*n;
-          if(tx<0||ty<0||tx>=COLS||ty>=ROWS||game.grid[ty][tx]!==EMPTY||game.bombAt(tx,ty)) break;
-          if(game.crateSlides?.some(s=>s.tx===tx&&s.ty===ty)) break;
-          travel++;
-          if(enemies.some(e=>tile(e.x)===tx&&tile(e.y)===ty)) hitEnemy=true;
+          if(tx<0||ty<0||tx>=COLS||ty>=ROWS||game.grid[ty][tx]!==EMPTY
+            ||(game.bombAt(tx,ty)&&game.bombAt(tx,ty)!==bomb)
+            ||game.crateSlides?.some(sl=>sl.tx===tx&&sl.ty===ty)) break;
+          if(players.some(p=>p.id!==this.id&&Math.abs(tile(p.x)-tx)<=0&&Math.abs(tile(p.y)-ty)<=0)) break;
+          // 不能把泡踢进自己当前格；引擎也会在该角色处阻挡。
+          if(Math.abs(sx-tx)===0&&Math.abs(sy-ty)===0) break;
+          stopX=tx; stopY=ty; travel++;
         }
-        if(travel<2) continue;
-        const towardEnemy=enemies.some(e=>{
-          const ex=tile(e.x),ey=tile(e.y);
-          return (d.dx!==0&&ey===bomb.ty&&Math.sign(ex-bomb.tx)===d.dx&&Math.abs(ex-bomb.tx)<=travel+1)
-            ||(d.dy!==0&&ex===bomb.tx&&Math.sign(ey-bomb.ty)===d.dy&&Math.abs(ey-bomb.ty)<=travel+1);
-        });
-        const score=(threatensMe?16:0)+(hitEnemy?14:0)+(towardEnemy?8:0)+Math.min(4,travel)-(Math.abs(ax-sx)+Math.abs(ay-sy));
-        if(!chosen||score>chosen.score) chosen={ax,ay,dir:d.dir,score};
+        if(travel<1) continue;
+        const blast=computeFlameCells(game.grid,stopX,stopY,bomb.range);
+        const hitsEnemy=enemies.some(e=>blast.some(([x,y])=>x===tile(e.x)&&y===tile(e.y)));
+        const hitsMe=blast.some(([x,y])=>x===sx&&y===sy);
+        if(!hitsEnemy || hitsMe) continue;
+        const distance=Math.abs(ax-sx)+Math.abs(ay-sy);
+        const score=(hitsEnemy?18:0)+Math.min(4,travel)-distance*1.2;
+        if(!best||score>best.score) best={bomb,ax,ay,dir:d.dir,score};
       }
-      if(!chosen||chosen.score<8) continue;
-      const path=(sx===chosen.ax&&sy===chosen.ay)?[]:this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===chosen.ax&&y===chosen.ay,
-        {maxTicks:75});
-      if(!path?.length && (sx!==chosen.ax||sy!==chosen.ay)) continue;
-      const candidate={bomb, ...chosen, path:path||[]};
-      if(!best||candidate.score>best.score) best=candidate;
     }
-    if(!best) return null;
-    if(best.path.length) {
-      this.path=best.path;
+    if(!best||best.score<8) return null;
+    const path=(sx===best.ax&&sy===best.ay)?[]:this.findTimedPath(game,me,hazards,
+      (x,y,t)=>t>0&&x===best.ax&&y===best.ay,{maxTicks:75});
+    if(!path?.length&&(sx!==best.ax||sy!==best.ay)) return null;
+    if(path?.length) {
+      this.path=path;
       this.lastTarget='kick-setup';
       return {dirs:this.follow(me),place:false,use:false};
     }
-    // 站到泡后方后，向泡方向移动；引擎在碰撞时执行原生踢泡逻辑。
+    // 抵达泡后方后持续朝泡移动；引擎碰撞时会执行原生 tryKick。
     this.lastKickTick=game.tickCount;
     this.lastTarget='kick';
     return {dirs:[best.dir],place:false,use:false};
