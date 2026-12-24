@@ -378,6 +378,11 @@ export class BotBrain {
           stopX=tx; stopY=ty; travel++;
         }
         if(travel<1) continue;
+        // 踢泡后 Bot 仍需从原站位脱离爆炸范围；若水泡滑行耗时后剩余引信
+        // 不足以让 Bot 至少走开一格，就不执行这次高风险踢泡。
+        const slideTicks=Math.ceil(travel*TILE/(KICK_SPEED*DT));
+        const escapeTicks=Math.max(2,Math.ceil(TILE/(Math.max(72,game.effSpeed(me))*DT)));
+        if(bomb.fuse-slideTicks < escapeTicks+2) continue;
         const blast=computeFlameCells(game.grid,stopX,stopY,bomb.range);
         const hitsEnemy=enemies.some(e=>blast.some(([x,y])=>x===tile(e.x)&&y===tile(e.y)));
         const hitsMe=blast.some(([x,y])=>x===sx&&y===sy);
