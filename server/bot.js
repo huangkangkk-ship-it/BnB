@@ -445,6 +445,7 @@ export class BotBrain {
     const x=tile(me.x), y=tile(me.y);
     const enemies=[...game.players.values()].filter(p=>p.id!==this.id&&p.alive&&!p.trapped);
     const blast=computeFlameCells(game.grid,x,y,me.range);
+    const blastSet=new Set(blast.map(([bx,by])=>key(bx,by)));
     let boxCount=0, score=0;
     for(const [bx,by] of blast) {
       if(isSoft(game.grid[by]?.[bx])) boxCount++;
@@ -461,6 +462,21 @@ export class BotBrain {
       const exits=DIRS.filter(d=>this.walkable(game,ex+d.dx,ey+d.dy,ex,ey)).length;
       if(blast.some(([bx,by])=>Math.abs(ex-bx)+Math.abs(ey-by)<=1)) {
         score += exits<=1?10:exits===2?4:0;
+      }
+      // 不只瞄准敌人当前所在格：按其最近方向做短距离预测，
+      // 若引信期间的可能落点进入爆炸线，给封路布雷额外权重。
+      const dir=e.dirs?.[e.dirs.length-1];
+      if(dir) {
+        const ticks=Math.min(Math.round(TICK_RATE*0.9),Math.max(1,Math.floor(BOMB_FUSE_TICKS*0.4)));
+        const tiles=Math.min(2,Math.floor(game.effSpeed(e)*DT*ticks/TILE));
+        let px=ex,py=ey;
+        if(dir==='left') px-=tiles;
+        else if(dir==='right') px+=tiles;
+        else if(dir==='up') py-=tiles;
+        else if(dir==='down') py+=tiles;
+        if(px>0&&py>0&&px<COLS-1&&py<ROWS-1&&blastSet.has(key(px,py))) score+=9;
+        else if(px>0&&py>0&&px<COLS-1&&py<ROWS-1
+          &&blast.some(([bx,by])=>Math.abs(px-bx)+Math.abs(py-by)===1)) score+=3;
       }
     }
     if(score < 4) return null;
