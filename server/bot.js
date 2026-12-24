@@ -41,13 +41,20 @@ export class BotBrain {
     const x = tile(me.x), y = tile(me.y);
     this.currentTile = [x, y];
     const hazards = this.predictHazards(game);
-    const nowDanger = hazards.some(h => h.start <= 0 && h.end >= 0 && h.cells.has(key(x, y)));
-    const remote = [...game.bombs.values()].find(b => b.remote && b.ownerId === this.id);
-    if (remote) {
-      const blast = new Set(computeFlameCells(game.grid, remote.tx, remote.ty, remote.range).map(([a,b]) => key(a,b)));
-      if (!blast.has(key(x,y))) return { dirs: this.follow(me), place: true, use: false };
-      hazards.push({ start: 0, end: EXPLOSION_TICKS + 2, cells: blast });
+    // 自己可能同时持有多个遥控水泡；必须离开所有遥控泡的覆盖区再统一引爆，
+    // 否则只检查其中一个会导致另一个遥控泡仍覆盖自己时误引爆。
+    const remotes = [...game.bombs.values()].filter(b => b.remote && b.ownerId === this.id);
+    if (remotes.length) {
+      const remoteBlasts = remotes.map(b => new Set(
+        computeFlameCells(game.grid, b.tx, b.ty, b.range).map(([a,b]) => key(a,b)),
+      ));
+      const insideAnyRemoteBlast = remoteBlasts.some(blast => blast.has(key(x,y)));
+      if (!insideAnyRemoteBlast) return { dirs: this.follow(me), place: true, use: false };
+      for (const cells of remoteBlasts) {
+        hazards.push({ start: 0, end: EXPLOSION_TICKS + 2, cells });
+      }
     }
+    const nowDanger = hazards.some(h => h.start <= 0 && h.end >= 0 && h.cells.has(key(x, y)));
 
     this.detectStuck(me);
     const stepTicks = Math.max(2, Math.ceil(TILE / (Math.max(72, game.effSpeed(me)) * DT)));
@@ -107,8 +114,10 @@ export class BotBrain {
   }
 
   predictHazards(game) {
-    const bombs = [...game.bombs.values()].filter(b => !b.remote);
-    const times = new Map(bombs.map(b => [b.id, Math.max(0, b.fuse)]));
+    // 遥控泡本身不会倒计时，但会被普通泡连锁引爆；先纳入链式传播，
+    // 只有被链式触发的遥控泡才生成有限时间的危险区。
+    const bombs = [...game.bombs.values()];
+    const times = new Map(bombs.map(b => [b.id, b.remote ? Infinity : Math.max(0, b.fuse)]));
     // A blast that reaches another bomb triggers it; repeat until the chain stabilizes.
     let changed = true;
     for (let pass = 0; changed && pass < bombs.length + 1; pass++) {
@@ -128,6 +137,7 @@ export class BotBrain {
     const out = [];
     for (const b of bombs) {
       const start = times.get(b.id);
+      if (!Number.isFinite(start)) continue; // 未被触发的遥控泡不会自行爆炸
       out.push({ start, end: start + EXPLOSION_TICKS, cells: new Set(computeFlameCells(game.grid,b.tx,b.ty,b.range).map(([a,c])=>key(a,c))) });
     }
     for (const e of game.explosions) {
