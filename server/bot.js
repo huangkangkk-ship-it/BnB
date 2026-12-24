@@ -438,6 +438,38 @@ export class BotBrain {
     return {dirs:[best.dir],place:false,use:false};
   }
 
+  // Estimate how many independent escape directions remain after a candidate blast.
+  // This scores corridor denial, not just whether the enemy currently stands in the flame line.
+  enemyEscapeOptions(game, enemy, blastSet, maxSteps) {
+    const sx=tile(enemy.x), sy=tile(enemy.y);
+    const flying=enemy.mount==='ufo';
+    const canStand=(x,y)=>{
+      if(x<=0||y<=0||x>=COLS-1||y>=ROWS-1) return false;
+      if(!flying&&game.grid[y]?.[x]!==EMPTY) return false;
+      if(game.bombAt(x,y)) return false;
+      if(game.crateSlides?.some(sl=>sl.tx===x&&sl.ty===y)) return false;
+      return true;
+    };
+    let routes=0, area=0;
+    for(const d of DIRS) {
+      const nx=sx+d.dx, ny=sy+d.dy;
+      if(!canStand(nx,ny)||blastSet.has(key(nx,ny))) continue;
+      routes++;
+      const queue=[[nx,ny,1]], seen=new Set([key(nx,ny)]);
+      for(let i=0;i<queue.length;i++) {
+        const [x,y,depth]=queue[i];
+        if(depth>=maxSteps) continue;
+        for(const step of DIRS) {
+          const ax=x+step.dx, ay=y+step.dy, k=key(ax,ay);
+          if(seen.has(k)||blastSet.has(k)||!canStand(ax,ay)) continue;
+          seen.add(k);
+          queue.push([ax,ay,depth+1]);
+        }
+      }
+      area+=seen.size;
+    }
+    return {routes,area};
+  }
   chooseBomb(game, me, hazards) {
     let owned=0;
     for(const b of game.bombs.values()) if(b.ownerId===this.id) owned++;
@@ -477,6 +509,17 @@ export class BotBrain {
         if(px>0&&py>0&&px<COLS-1&&py<ROWS-1&&blastSet.has(key(px,py))) score+=9;
         else if(px>0&&py>0&&px<COLS-1&&py<ROWS-1
           &&blast.some(([bx,by])=>Math.abs(px-bx)+Math.abs(py-by)===1)) score+=3;
+      }
+      // Reward placements that cut off escape directions or leave only a tiny safe pocket.
+      const blastDistance=Math.min(...blast.map(([bx,by])=>Math.abs(ex-bx)+Math.abs(ey-by)));
+      if(blastDistance<=2) {
+        const maxSteps=Math.min(7,Math.max(2,Math.floor(game.effSpeed(e)*DT*BOMB_FUSE_TICKS/TILE)));
+        const escape=this.enemyEscapeOptions(game,e,blastSet,maxSteps);
+        if(escape.routes===0) score+=20;
+        else if(escape.routes===1) score+=13;
+        else if(escape.routes===2) score+=6;
+        if(escape.area<=4) score+=6;
+        else if(escape.area<=8) score+=3;
       }
     }
     if(score < 4) return null;
