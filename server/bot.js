@@ -314,14 +314,16 @@ export class BotBrain {
     const candidates=[];
     // 只考虑靠近敌人、且推向敌人方向的箱子；Bot 可从侧面绕到箱子后方。
     for(let cy=1;cy<ROWS-1;cy++) for(let cx=1;cx<COLS-1;cx++) {
-      if(game.grid[cy][cx]!==CRATE) continue;
+      if(game.grid[cy][cx]!==CRATE
+        ||game.crateSlides?.some(sl=>sl.fx===cx&&sl.fy===cy)) continue;
       for(const d of DIRS) {
         const ax=cx-d.dx, ay=cy-d.dy;
         const nx=cx+d.dx, ny=cy+d.dy;
         if(!this.walkable(game,ax,ay,sx,sy)) continue;
         if(nx<0||ny<0||nx>=COLS||ny>=ROWS||game.grid[ny][nx]!==EMPTY
           ||game.bombAt(nx,ny)||game.items.some(it=>it.x===nx&&it.y===ny)
-          ||game.crateSlides?.some(sl=>sl.tx===nx&&sl.ty===ny)) continue;
+          ||game.crateSlides?.some(sl=>sl.tx===nx&&sl.ty===ny)
+          ||[...game.players.values()].some(p=>p.alive&&game.overlapsTile(p,nx,ny))) continue;
         const useful=enemies.some(e=>{
           const ex=tile(e.x),ey=tile(e.y);
           if(d.dx!==0) return ey===cy && Math.sign(ex-cx)===d.dx
