@@ -384,9 +384,15 @@ export class BotBrain {
         const escapeTicks=Math.max(2,Math.ceil(TILE/(Math.max(72,game.effSpeed(me))*DT)));
         if(bomb.fuse-slideTicks < escapeTicks+2) continue;
         const blast=computeFlameCells(game.grid,stopX,stopY,bomb.range);
-        const hitsEnemy=enemies.some(e=>blast.some(([x,y])=>x===tile(e.x)&&y===tile(e.y)));
-        const hitsMe=blast.some(([x,y])=>x===sx&&y===sy);
-        if(!hitsEnemy || hitsMe) continue;
+        const blastSet=new Set(blast.map(([x,y])=>key(x,y)));
+        // Bot 踢泡时会停在泡后方；必须至少有一格可立即撤离的安全出口。
+        const hasEscape=DIRS.some(ed=>{
+          const ex=ax+ed.dx, ey=ay+ed.dy;
+          return this.walkable(game,ex,ey,ax,ay)&&!blastSet.has(key(ex,ey));
+        });
+        const hitsEnemy=enemies.some(e=>blastSet.has(key(tile(e.x),tile(e.y))));
+        const hitsMe=blastSet.has(key(sx,sy));
+        if(!hitsEnemy || hitsMe || !hasEscape) continue;
         const distance=Math.abs(ax-sx)+Math.abs(ay-sy);
         const score=(hitsEnemy?18:0)+Math.min(4,travel)-distance*1.2;
         if(!best||score>best.score) best={bomb,ax,ay,dir:d.dir,score};
