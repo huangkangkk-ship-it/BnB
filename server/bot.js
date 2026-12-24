@@ -31,6 +31,7 @@ export class BotBrain {
     this.aggression = [0.18, 0.3, 0.44, 0.58, 0.7][this.skill - 1];
     this.waitNode = null;
     this.waitTicks = 0;
+    this.lastTurtleDismountTick = -99999;
   }
 
   decide(game) {
@@ -81,6 +82,30 @@ export class BotBrain {
     }
 
     if (this.path.length) return { dirs: this.follow(me), place: false, use: false };
+
+    // 绿乌龟速度过低（84）；在安全条件下用一次自有普通泡拆除坐骑。
+    // 坐骑会替玩家挡住这次自爆，并由引擎给予短暂无敌；必须先找到完整逃生路线，
+    // 且避开现有炸弹/火焰，不能为了提速把 Bot 送进真正的死亡风险。
+    if (me.mount === 'turtle' && game.tickCount - this.lastTurtleDismountTick > 180
+        && me.grace <= 0 && remotes.length === 0 && !nowDanger && !imminentHere
+        && !game.bombAt(x,y)) {
+      const selfBlast = computeFlameCells(game.grid,x,y,me.range);
+      const dismountHazards = [...hazards,{
+        start:BOMB_FUSE_TICKS,end:BOMB_FUSE_TICKS+EXPLOSION_TICKS+3,
+        cells:new Set(selfBlast.map(([a,b])=>key(a,b))),
+      }];
+      const escape = this.findTimedPath(game,me,dismountHazards,
+        (a,b,t)=>t>=BOMB_FUSE_TICKS-4&&!this.isThreatened(dismountHazards,a,b,t,1)
+          &&this.mobility(game,a,b)>=2,
+        {block:new Set([key(x,y)]),maxTicks:BOMB_FUSE_TICKS+12});
+      if (escape?.length) {
+        this.path=escape;
+        this.lastTarget='turtle-dismount';
+        this.lastTurtleDismountTick=game.tickCount;
+        return {dirs:this.follow(me),place:true,use:false};
+      }
+    }
+
     // 只有当前站位已脱离全部自有遥控泡覆盖区、且没有待完成的逃生路线时才引爆。
     if (canDetonateRemotes) return { dirs: [], place: true, use: false };
 
