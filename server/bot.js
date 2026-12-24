@@ -37,6 +37,9 @@ export class BotBrain {
     const me = game.players.get(this.id);
     if (!me || !me.alive) return { dirs: [], place: false, use: false };
     if (me.trapped) return { dirs: [], place: false, use: me.inv.needle > 0 };
+    // 大厅在每个游戏 tick 前调用 decide；开局倒计时期间引擎拒绝放泡且冻结移动。
+    // 此时提前规划布雷会造成“放泡请求被拒绝、逃生路线却被保存”的状态错位。
+    if (game.warmup > 0) return { dirs: [], place: false, use: false };
 
     const x = tile(me.x), y = tile(me.y);
     this.currentTile = [x, y];
