@@ -392,7 +392,7 @@ export class BotBrain {
         if(travel<1) continue;
         // 踢泡后 Bot 仍需从原站位脱离爆炸范围；若水泡滑行耗时后剩余引信
         // 不足以让 Bot 至少走开一格，就不执行这次高风险踢泡。
-        const slideTicks=Math.ceil(travel*TILE/(KICK_SPEED*DT));
+        const slideTicks=Math.ceil((firstCross+(travel-1)*TILE)/(KICK_SPEED*DT));
         const escapeTicks=Math.max(2,Math.ceil(TILE/(Math.max(72,game.effSpeed(me))*DT)));
         if(bomb.fuse-slideTicks < escapeTicks+2) continue;
         const blast=computeFlameCells(game.grid,stopX,stopY,bomb.range);
