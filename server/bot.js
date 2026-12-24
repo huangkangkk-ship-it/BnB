@@ -372,7 +372,7 @@ export class BotBrain {
           if(tx<0||ty<0||tx>=COLS||ty>=ROWS||game.grid[ty][tx]!==EMPTY
             ||(game.bombAt(tx,ty)&&game.bombAt(tx,ty)!==bomb)
             ||game.crateSlides?.some(sl=>sl.tx===tx&&sl.ty===ty)) break;
-          if(players.some(p=>p.id!==this.id&&Math.abs(tile(p.x)-tx)<=0&&Math.abs(tile(p.y)-ty)<=0)) break;
+          if(players.some(p=>p.id!==this.id&&tile(p.x)===tx&&tile(p.y)===ty)) break;
           // 不能把泡踢进自己当前格；引擎也会在该角色处阻挡。
           if(Math.abs(sx-tx)===0&&Math.abs(sy-ty)===0) break;
           stopX=tx; stopY=ty; travel++;
@@ -389,7 +389,7 @@ export class BotBrain {
     }
     if(!best||best.score<8) return null;
     const path=(sx===best.ax&&sy===best.ay)?[]:this.findTimedPath(game,me,hazards,
-      (x,y,t)=>t>0&&x===best.ax&&y===best.ay,{maxTicks:75});
+      (x,y,t)=>t>0&&x===best.ax&&y===best.ay,{maxTicks:Math.max(1,best.bomb.fuse-3)});
     if(!path?.length&&(sx!==best.ax||sy!==best.ay)) return null;
     if(path?.length) {
       this.path=path;
