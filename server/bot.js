@@ -18,6 +18,36 @@ const key = (x, y) => `${x},${y}`;
 const center = n => n * TILE + TILE / 2;
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
 
+// Binary min-heap keeps A* frontier operations O(log n), avoiding repeated full-array sorts.
+function heapPush(heap, node) {
+  let i = heap.length;
+  heap.push(node);
+  while (i > 0) {
+    const p = (i - 1) >> 1;
+    if (heap[p].score <= node.score) break;
+    heap[i] = heap[p];
+    i = p;
+  }
+  heap[i] = node;
+}
+function heapPop(heap) {
+  const first = heap[0];
+  const last = heap.pop();
+  if (heap.length) {
+    let i = 0;
+    while (true) {
+      let child = i * 2 + 1;
+      if (child >= heap.length) break;
+      if (child + 1 < heap.length && heap[child + 1].score < heap[child].score) child++;
+      if (heap[child].score >= last.score) break;
+      heap[i] = heap[child];
+      i = child;
+    }
+    heap[i] = last;
+  }
+  return first;
+}
+
 export class BotBrain {
   constructor(id, { skill = 5 } = {}) {
     this.id = id;
@@ -211,8 +241,7 @@ export class BotBrain {
     const queue = [start], best = new Map([[key(sx,sy)+'@0',0]]);
     let winner = null, visited = 0;
     while (queue.length && visited++ < 2200) {
-      queue.sort((a,b) => a.score-b.score);
-      const cur = queue.shift();
+      const cur = heapPop(queue);
       if (cur.t > 0 && goal(cur.x,cur.y,cur.t)) { winner = cur; break; }
       const moves = [...DIRS, {dx:0,dy:0,dir:null}];
       for (const m of moves) {
@@ -229,7 +258,7 @@ export class BotBrain {
         const cost=nt + this.positionPenalty(game,nx,ny);
         if((best.get(nk)??Infinity)<=cost) continue;
         best.set(nk,cost);
-        queue.push({x:nx,y:ny,t:nt,path:[...cur.path,[nx,ny,m.dir?0:stepTicks]],score:cost+this.heuristic(game,nx,ny)});
+        heapPush(queue,{x:nx,y:ny,t:nt,path:[...cur.path,[nx,ny,m.dir?0:stepTicks]],score:cost+this.heuristic(game,nx,ny)});
       }
     }
     return winner?.path || null;
