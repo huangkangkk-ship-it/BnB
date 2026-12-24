@@ -372,8 +372,13 @@ export class BotBrain {
         // 与引擎 updateBombSlides 保持一致：水泡遇到角色时停在角色前一格。
         let stopX=bomb.tx, stopY=bomb.ty, travel=0;
         // 按剩余引信时间与引擎真实踢泡速度估算可滑行格数，而不是固定只预测 4 格。
-        const maxSlideTiles=Math.min(Math.max(COLS,ROWS),
-          Math.ceil(bomb.fuse*KICK_SPEED*DT/TILE)+1);
+        const slideDistance=bomb.fuse*KICK_SPEED*DT;
+        const bombAxis=d.dx!==0?bomb.px:bomb.py;
+        const nextBoundary=d.dx>0?(bomb.tx+1)*TILE:d.dx<0?bomb.tx*TILE:
+          d.dy>0?(bomb.ty+1)*TILE:bomb.ty*TILE;
+        const firstCross=Math.abs(nextBoundary-bombAxis);
+        const maxSlideTiles=slideDistance<firstCross?0:Math.min(
+          Math.max(COLS,ROWS),1+Math.floor((slideDistance-firstCross)/TILE));
         for(let n=1;n<=maxSlideTiles;n++) {
           const tx=bomb.tx+d.dx*n, ty=bomb.ty+d.dy*n;
           if(tx<0||ty<0||tx>=COLS||ty>=ROWS||game.grid[ty][tx]!==EMPTY
