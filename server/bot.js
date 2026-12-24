@@ -142,16 +142,8 @@ export class BotBrain {
     // 只有当前站位已脱离全部自有遥控泡覆盖区、且没有待完成的逃生路线时才引爆。
     if (canDetonateRemotes) return { dirs: [], place: true, use: false };
 
-    // Expensive tactical planning is throttled to once every 4 ticks (about 7.5 times/sec).
-    // Movement and emergency escape still update every server tick, keeping controls responsive
-    // while avoiding repeated full-map searches when no useful target is available.
-    if (game.tickCount - this.lastPlanTick < 4) {
-      return { dirs: [], place: false, use: false };
-    }
-    this.lastPlanTick = game.tickCount;
-
-    // 推箱需要连续按住至少 PUSH_TICKS；不能被下方 4-tick 战术节流打断。
-    // 一旦启动，持续给引擎同一方向，直到箱子滑动完成、源格清空或超时。
+    // 推箱需要连续按住至少 PUSH_TICKS；必须放在战术节流之前，
+    // 否则每隔几 tick 返回空方向会重置引擎 pushAcc，导致永远推不动。
     if (this.pushPlan) {
       const p=this.pushPlan;
       const sliding=game.crateSlides?.some(s=>s.fx===p.cx&&s.fy===p.cy);
@@ -163,7 +155,7 @@ export class BotBrain {
       this.pushPlan=null;
     }
 
-    // 规划节流只限制新战术；持续执行中的推箱不受节流影响。
+    // 仅限制新战术规划频率；紧急逃生和持续推箱不受影响。
     if (game.tickCount - this.lastPlanTick < 4) {
       return { dirs: [], place: false, use: false };
     }
