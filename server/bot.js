@@ -116,9 +116,10 @@ export class BotBrain {
     // 绿乌龟速度过低（84）；在安全条件下用一次自有普通泡拆除坐骑。
     // 坐骑会替玩家挡住这次自爆，并由引擎给予短暂无敌；必须先找到完整逃生路线，
     // 且避开现有炸弹/火焰，不能为了提速把 Bot 送进真正的死亡风险。
+    const ownedBombs = [...game.bombs.values()].filter(b=>b.ownerId===this.id).length;
     if (me.mount === 'turtle' && game.tickCount - this.lastTurtleDismountTick > 180
-        && me.grace <= 0 && remotes.length === 0 && !nowDanger && !imminentHere
-        && !game.bombAt(x,y)) {
+        && me.grace <= 0 && remotes.length === 0 && ownedBombs < me.maxBombs
+        && !nowDanger && !imminentHere && !game.bombAt(x,y)) {
       const selfBlast = computeFlameCells(game.grid,x,y,me.range);
       const dismountHazards = [...hazards,{
         start:BOMB_FUSE_TICKS,end:BOMB_FUSE_TICKS+EXPLOSION_TICKS+3,
