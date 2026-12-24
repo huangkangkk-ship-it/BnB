@@ -276,9 +276,20 @@ export class BotBrain {
         if (m.dir && !this.walkable(game,nx,ny,sx,sy)) continue;
         if (!m.dir && !this.walkable(game,nx,ny,sx,sy)) continue;
         if (this.isThreatened(hazards,nx,ny,nt,2)) continue;
-        // Also reject paths whose tile is hit during the travel interval.
+        // 移动并非瞬移：抵达下一格前，角色仍有一段时间占据当前格。
+        // 旧逻辑只检查目的格，可能规划出“目的格安全、离开途中却被当前格火焰击中”的路线。
+        // 按半格行程估算离开时间；原地等待则整段时间都必须保证当前格安全。
         let unsafe=false;
-        for(let t=cur.t+1;t<=nt;t+=2) if(this.isThreatened(hazards,nx,ny,t,0)){unsafe=true;break;}
+        const sourceHold=m.dir?Math.max(1,Math.ceil(stepTicks/2)):stepTicks;
+        for(let t=cur.t+1;t<=Math.min(nt,cur.t+sourceHold);t++) {
+          if(this.isThreatened(hazards,cur.x,cur.y,t,0)){unsafe=true;break;}
+        }
+        // 目的格也要覆盖完整移动区间，避免火焰在到达前后出现。
+        if(!unsafe) {
+          for(let t=cur.t+1;t<=nt;t+=2) {
+            if(this.isThreatened(hazards,nx,ny,t,0)){unsafe=true;break;}
+          }
+        }
         if(unsafe) continue;
         const nk=key(nx,ny)+'@'+nt;
         const cost=nt + this.positionPenalty(game,nx,ny);
