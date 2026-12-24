@@ -101,6 +101,12 @@ export class BotBrain {
 
   detectStuck(me) {
     const pos = `${Math.round(me.x)},${Math.round(me.y)}`;
+    // 路径规划主动等待爆炸经过时，原地不动是预期行为，不应误判为卡死。
+    if (this.waitNode) {
+      this.lastPos = pos;
+      this.stuckTicks = 0;
+      return;
+    }
     if (pos === this.lastPos) this.stuckTicks++;
     else this.stuckTicks = 0;
     this.lastPos = pos;
