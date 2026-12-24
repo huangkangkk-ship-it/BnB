@@ -440,8 +440,8 @@ export class BotBrain {
 
   // Estimate how many independent escape directions remain after a candidate blast.
   // This scores corridor denial, not just whether the enemy currently stands in the flame line.
-  enemyEscapeOptions(game, enemy, blastSet, maxSteps) {
-    const sx=tile(enemy.x), sy=tile(enemy.y);
+  enemyEscapeOptions(game, enemy, blastSet, maxSteps, startX=tile(enemy.x), startY=tile(enemy.y)) {
+    const sx=startX, sy=startY;
     const flying=enemy.mount==='ufo';
     const canStand=(x,y)=>{
       if(x<=0||y<=0||x>=COLS-1||y>=ROWS-1) return false;
@@ -566,8 +566,18 @@ export class BotBrain {
         const gx=ex+d.dx, gy=ey+d.dy;
         if(!this.walkable(game,gx,gy,sx,sy)) continue;
         const distance=Math.abs(gx-sx)+Math.abs(gy-sy);
-        const canHit=computeFlameCells(game.grid,gx,gy,me.range).some(([bx,by])=>bx===ex&&by===ey);
-        candidates.push({x:gx,y:gy,score:(canHit?11:6)*chaseWeight-distance*0.75});
+        const futureBlast=computeFlameCells(game.grid,gx,gy,me.range);
+        const futureSet=new Set(futureBlast.map(([bx,by])=>key(bx,by)));
+        const canHit=futureSet.has(key(ex,ey));
+        let denial=0;
+        const blastDistance=Math.min(...futureBlast.map(([bx,by])=>Math.abs(ex-bx)+Math.abs(ey-by)));
+        if(blastDistance<=2) {
+          const steps=Math.min(6,Math.max(2,Math.floor(speed*DT*BOMB_FUSE_TICKS/TILE)));
+          const escape=this.enemyEscapeOptions(game,enemy,futureSet,steps,ex,ey);
+          denial=escape.routes===0?15:escape.routes===1?10:escape.routes===2?4:0;
+          if(escape.area<=4) denial+=4;
+        }
+        candidates.push({x:gx,y:gy,score:(canHit?11:6)*chaseWeight-distance*0.75+denial});
       }
     }
 
