@@ -159,9 +159,9 @@ export class BotBrain {
     }
 
     const kickAction = this.chooseKick(game, me, hazards);
+    if (kickAction) return kickAction;
     const pushAction = this.choosePush(game, me, hazards);
     if (pushAction) return pushAction;
-    if (kickAction) return kickAction;
 
     const attack = this.chooseBomb(game, me, hazards);
     if (attack) return attack;
@@ -317,7 +317,7 @@ export class BotBrain {
             ||(ex===sx&&cx===sx&&((sy<cy&&cy<ey&&d.dy===1)||(sy>cy&&cy>ey&&d.dy===-1)));
         });
         if(!useful) continue;
-        const path=this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===ax&&y===ay,{maxTicks:90});
+        const path=(sx===ax&&sy===ay)?[]:this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===ax&&y===ay,{maxTicks:90});
         if(!path?.length&& (sx!==ax||sy!==ay)) continue;
         const distance=Math.abs(ax-sx)+Math.abs(ay-sy);
         const enemyDistance=Math.min(...enemies.map(e=>Math.abs(tile(e.x)-cx)+Math.abs(tile(e.y)-cy)));
@@ -370,7 +370,7 @@ export class BotBrain {
         if(!chosen||score>chosen.score) chosen={ax,ay,dir:d.dir,score};
       }
       if(!chosen||chosen.score<8) continue;
-      const path=this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===chosen.ax&&y===chosen.ay,
+      const path=(sx===chosen.ax&&sy===chosen.ay)?[]:this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===chosen.ax&&y===chosen.ay,
         {maxTicks:75});
       if(!path?.length && (sx!==chosen.ax||sy!==chosen.ay)) continue;
       const candidate={bomb, ...chosen, path:path||[]};
