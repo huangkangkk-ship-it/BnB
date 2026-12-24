@@ -148,6 +148,9 @@ export class BotBrain {
     }
     this.lastPlanTick = game.tickCount;
 
+    const kickAction = this.chooseKick(game, me, hazards);
+    if (kickAction) return kickAction;
+
     const attack = this.chooseBomb(game, me, hazards);
     if (attack) return attack;
 
@@ -280,6 +283,57 @@ export class BotBrain {
     let n=0;
     for(const d of DIRS) if(this.walkable(game,x+d.dx,y+d.dy,x,y)) n++;
     return n;
+  }
+
+  chooseKick(game, me, hazards) {
+    if (!me.kick || me.mount || game.tickCount - (this.lastKickTick ?? -99999) < 12) return null;
+    const sx=tile(me.x), sy=tile(me.y);
+    const enemies=[...game.players.values()].filter(p=>p.id!==this.id&&p.alive&&!p.trapped);
+    let best=null;
+    for (const bomb of game.bombs.values()) {
+      // 遥控泡不会自行爆炸；只处理短时间内会爆炸的普通泡。
+      if (bomb.remote || bomb.slide || bomb.fuse > Math.round(1.35*TICK_RATE)) continue;
+      const dangerCells=computeFlameCells(game.grid,bomb.tx,bomb.ty,bomb.range);
+      const threatensMe=dangerCells.some(([x,y])=>Math.abs(x-sx)+Math.abs(y-sy)<=1);
+      let chosen=null;
+      for (const d of DIRS) {
+        const ax=bomb.tx-d.dx, ay=bomb.ty-d.dy;
+        if (!this.walkable(game,ax,ay,sx,sy)) continue;
+        // 踢泡后沿直线滑行；目标方向必须有足够空格，且不能直接撞入己方或敌方角色。
+        let travel=0, hitEnemy=false;
+        for(let n=1;n<=4;n++) {
+          const tx=bomb.tx+d.dx*n, ty=bomb.ty+d.dy*n;
+          if(tx<0||ty<0||tx>=COLS||ty>=ROWS||game.grid[ty][tx]!==EMPTY||game.bombAt(tx,ty)) break;
+          if(game.crateSlides?.some(s=>s.tx===tx&&s.ty===ty)) break;
+          travel++;
+          if(enemies.some(e=>tile(e.x)===tx&&tile(e.y)===ty)) hitEnemy=true;
+        }
+        if(travel<2) continue;
+        const towardEnemy=enemies.some(e=>{
+          const ex=tile(e.x),ey=tile(e.y);
+          return (d.dx!==0&&ey===bomb.ty&&Math.sign(ex-bomb.tx)===d.dx&&Math.abs(ex-bomb.tx)<=travel+1)
+            ||(d.dy!==0&&ex===bomb.tx&&Math.sign(ey-bomb.ty)===d.dy&&Math.abs(ey-bomb.ty)<=travel+1);
+        });
+        const score=(threatensMe?16:0)+(hitEnemy?14:0)+(towardEnemy?8:0)+Math.min(4,travel)-Math.abs(ax-sx)-Math.abs(ay-sy)*0.01;
+        if(!chosen||score>chosen.score) chosen={ax,ay,dir:d.dir,score};
+      }
+      if(!chosen||chosen.score<8) continue;
+      const path=this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===chosen.ax&&y===chosen.ay,
+        {maxTicks:75});
+      if(!path?.length && (sx!==chosen.ax||sy!==chosen.ay)) continue;
+      const candidate={bomb, ...chosen, path:path||[]};
+      if(!best||candidate.score>best.score) best=candidate;
+    }
+    if(!best) return null;
+    if(best.path.length) {
+      this.path=best.path;
+      this.lastTarget='kick-setup';
+      return {dirs:this.follow(me),place:false,use:false};
+    }
+    // 站到泡后方后，向泡方向移动；引擎在碰撞时执行原生踢泡逻辑。
+    this.lastKickTick=game.tickCount;
+    this.lastTarget='kick';
+    return {dirs:[best.dir],place:false,use:false};
   }
 
   chooseBomb(game, me, hazards) {
