@@ -450,7 +450,8 @@ export class BotBrain {
       if(game.crateSlides?.some(sl=>sl.tx===x&&sl.ty===y)) return false;
       return true;
     };
-    let routes=0, area=0;
+    let routes=0;
+    const safeArea=new Set();
     for(const d of DIRS) {
       const nx=sx+d.dx, ny=sy+d.dy;
       if(!canStand(nx,ny)) continue;
@@ -459,7 +460,7 @@ export class BotBrain {
       let hasSafeDestination=false;
       for(let i=0;i<queue.length;i++) {
         const [x,y,depth]=queue[i];
-        if(!blastSet.has(key(x,y))) { hasSafeDestination=true; area++; }
+        if(!blastSet.has(key(x,y))) { hasSafeDestination=true; safeArea.add(key(x,y)); }
         if(depth>=maxSteps) continue;
         for(const step of DIRS) {
           const ax=x+step.dx, ay=y+step.dy, k=key(ax,ay);
@@ -470,7 +471,7 @@ export class BotBrain {
       }
       if(hasSafeDestination) routes++;
     }
-    return {routes,area};
+    return {routes,area:safeArea.size};
   }
   chooseBomb(game, me, hazards) {
     let owned=0;
