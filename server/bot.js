@@ -453,20 +453,22 @@ export class BotBrain {
     let routes=0, area=0;
     for(const d of DIRS) {
       const nx=sx+d.dx, ny=sy+d.dy;
-      if(!canStand(nx,ny)||blastSet.has(key(nx,ny))) continue;
-      routes++;
+      if(!canStand(nx,ny)) continue;
+      // A player may cross a future flame tile before detonation; only the final tile must be safe.
       const queue=[[nx,ny,1]], seen=new Set([key(nx,ny)]);
+      let hasSafeDestination=false;
       for(let i=0;i<queue.length;i++) {
         const [x,y,depth]=queue[i];
+        if(!blastSet.has(key(x,y))) { hasSafeDestination=true; area++; }
         if(depth>=maxSteps) continue;
         for(const step of DIRS) {
           const ax=x+step.dx, ay=y+step.dy, k=key(ax,ay);
-          if(seen.has(k)||blastSet.has(k)||!canStand(ax,ay)) continue;
+          if(seen.has(k)||!canStand(ax,ay)) continue;
           seen.add(k);
           queue.push([ax,ay,depth+1]);
         }
       }
-      area+=seen.size;
+      if(hasSafeDestination) routes++;
     }
     return {routes,area};
   }
