@@ -44,12 +44,13 @@ export class BotBrain {
     // 自己可能同时持有多个遥控水泡；必须离开所有遥控泡的覆盖区再统一引爆，
     // 否则只检查其中一个会导致另一个遥控泡仍覆盖自己时误引爆。
     const remotes = [...game.bombs.values()].filter(b => b.remote && b.ownerId === this.id);
+    let canDetonateRemotes = false;
     if (remotes.length) {
       const remoteBlasts = remotes.map(b => new Set(
         computeFlameCells(game.grid, b.tx, b.ty, b.range).map(([a,b]) => key(a,b)),
       ));
-      const insideAnyRemoteBlast = remoteBlasts.some(blast => blast.has(key(x,y)));
-      if (!insideAnyRemoteBlast) return { dirs: this.follow(me), place: true, use: false };
+      // 把所有自有遥控泡都作为当前危险区；即使已经离开覆盖区，也先完成其他逃生路线。
+      canDetonateRemotes = !remoteBlasts.some(blast => blast.has(key(x,y)));
       for (const cells of remoteBlasts) {
         hazards.push({ start: 0, end: EXPLOSION_TICKS + 2, cells });
       }
@@ -63,6 +64,8 @@ export class BotBrain {
     if (mustEscape) {
       this.lastGridVer = game.gridVer;
       this.lastPlanTick = game.tickCount;
+      this.waitNode = null;
+      this.waitTicks = 0;
       const escape = this.findTimedPath(game, me, hazards, (a,b,t) =>
         t >= 8 && !this.isThreatened(hazards, a, b, t, 12) && this.mobility(game, a, b) >= 2,
       );
@@ -75,6 +78,8 @@ export class BotBrain {
     }
 
     if (this.path.length) return { dirs: this.follow(me), place: false, use: false };
+    // 只有当前站位已脱离全部自有遥控泡覆盖区、且没有待完成的逃生路线时才引爆。
+    if (canDetonateRemotes) return { dirs: [], place: true, use: false };
 
     // Expensive tactical planning is throttled to once every 4 ticks (about 7.5 times/sec).
     // Movement and emergency escape still update every server tick, keeping controls responsive
@@ -163,6 +168,8 @@ export class BotBrain {
     if (game.grid[y][x] !== EMPTY && !(flying && x > 0 && y > 0 && x < COLS - 1 && y < ROWS - 1)) return false;
     const bomb = game.bombAt(x,y);
     if (bomb && !(x === startX && y === startY)) return false;
+    // 引擎会把滑动木箱的目标格也视为实体；寻路必须遵守同一碰撞规则。
+    if (game.crateSlides?.some(s => s.tx === x && s.ty === y)) return false;
     return true;
   }
 
