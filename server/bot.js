@@ -4,7 +4,7 @@
 
 import { TILE, COLS, ROWS, EMPTY, CRATE, isSoft } from './map.js';
 import {
-  computeFlameCells, BOMB_FUSE_TICKS, EXPLOSION_TICKS, ROUND_TICKS, TICK_RATE, DT,
+  computeFlameCells, BOMB_FUSE_TICKS, EXPLOSION_TICKS, ROUND_TICKS, TICK_RATE, DT, KICK_SPEED,
 } from './game.js';
 
 const DIRS = [
@@ -364,7 +364,10 @@ export class BotBrain {
         if (!this.walkable(game,ax,ay,sx,sy)) continue;
         // 与引擎 updateBombSlides 保持一致：水泡遇到角色时停在角色前一格。
         let stopX=bomb.tx, stopY=bomb.ty, travel=0;
-        for(let n=1;n<=4;n++) {
+        // 按剩余引信时间与引擎真实踢泡速度估算可滑行格数，而不是固定只预测 4 格。
+        const maxSlideTiles=Math.min(Math.max(COLS,ROWS),
+          Math.ceil(bomb.fuse*KICK_SPEED*DT/TILE)+1);
+        for(let n=1;n<=maxSlideTiles;n++) {
           const tx=bomb.tx+d.dx*n, ty=bomb.ty+d.dy*n;
           if(tx<0||ty<0||tx>=COLS||ty>=ROWS||game.grid[ty][tx]!==EMPTY
             ||(game.bombAt(tx,ty)&&game.bombAt(tx,ty)!==bomb)
