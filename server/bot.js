@@ -2,7 +2,7 @@
 // Replaces only server/bot.js. Game rules, lobby, rendering and assets stay upstream.
 // Planner: time-expanded search, chain-reaction prediction, tactical scoring and safe bomb placement.
 
-import { TILE, COLS, ROWS, EMPTY, isSoft } from './map.js';
+import { TILE, COLS, ROWS, EMPTY, CRATE, isSoft } from './map.js';
 import {
   computeFlameCells, BOMB_FUSE_TICKS, EXPLOSION_TICKS, ROUND_TICKS, TICK_RATE, DT,
 } from './game.js';
@@ -62,6 +62,7 @@ export class BotBrain {
     this.waitNode = null;
     this.waitTicks = 0;
     this.lastTurtleDismountTick = -99999;
+    this.pushPlan = null;
   }
 
   decide(game) {
@@ -100,6 +101,7 @@ export class BotBrain {
       this.lastPlanTick = game.tickCount;
       this.waitNode = null;
       this.waitTicks = 0;
+      this.pushPlan = null;
       const escape = this.findTimedPath(game, me, hazards, (a,b,t) =>
         t >= 8 && !this.isThreatened(hazards, a, b, t, 12) && this.mobility(game, a, b) >= 2,
       );
@@ -148,7 +150,17 @@ export class BotBrain {
     }
     this.lastPlanTick = game.tickCount;
 
+    if (this.pushPlan) {
+      const p=this.pushPlan;
+      if (game.grid[p.cy]?.[p.cx] === CRATE && game.tickCount-p.started < 30) {
+        return {dirs:[p.dir],place:false,use:false};
+      }
+      this.pushPlan=null;
+    }
+
     const kickAction = this.chooseKick(game, me, hazards);
+    const pushAction = this.choosePush(game, me, hazards);
+    if (pushAction) return pushAction;
     if (kickAction) return kickAction;
 
     const attack = this.chooseBomb(game, me, hazards);
@@ -285,6 +297,46 @@ export class BotBrain {
     return n;
   }
 
+  choosePush(game, me, hazards) {
+    const sx=tile(me.x), sy=tile(me.y);
+    const enemies=[...game.players.values()].filter(p=>p.id!==this.id&&p.alive&&!p.trapped);
+    let best=null;
+    for(let cy=1;cy<ROWS-1;cy++) for(let cx=1;cx<COLS-1;cx++) {
+      if(game.grid[cy][cx]!==CRATE) continue;
+      for(const d of DIRS) {
+        const ax=cx-d.dx, ay=cy-d.dy;
+        const nx=cx+d.dx, ny=cy+d.dy;
+        if(!this.walkable(game,ax,ay,sx,sy)) continue;
+        if(nx<0||ny<0||nx>=COLS||ny>=ROWS||game.grid[ny][nx]!==EMPTY
+          ||game.bombAt(nx,ny)||game.items.some(it=>it.x===nx&&it.y===ny)
+          ||game.crateSlides?.some(s=>s.tx===nx&&s.ty===ny)) continue;
+        // 只推开挡在自己与敌人直线路径上的 X 箱；不为无意义搬箱浪费时间。
+        const useful=enemies.some(e=>{
+          const ex=tile(e.x),ey=tile(e.y);
+          return (ey===sy&&cy===sy&&((sx<cx&&cx<ex&&d.dx===1)||(sx>cx&&cx>ex&&d.dx===-1)))
+            ||(ex===sx&&cx===sx&&((sy<cy&&cy<ey&&d.dy===1)||(sy>cy&&cy>ey&&d.dy===-1)));
+        });
+        if(!useful) continue;
+        const path=this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===ax&&y===ay,{maxTicks:90});
+        if(!path?.length&& (sx!==ax||sy!==ay)) continue;
+        const distance=Math.abs(ax-sx)+Math.abs(ay-sy);
+        const enemyDistance=Math.min(...enemies.map(e=>Math.abs(tile(e.x)-cx)+Math.abs(tile(e.y)-cy)));
+        const score=20-distance*1.4-enemyDistance*0.25;
+        if(!best||score>best.score) best={cx,cy,ax,ay,dir:d.dir,path:path||[],score};
+      }
+    }
+    if(!best||best.score<3) return null;
+    if(best.path.length) {
+      this.path=best.path;
+      this.lastTarget='push-setup';
+      return {dirs:this.follow(me),place:false,use:false};
+    }
+    // 持续按住推动方向，满足引擎的原生长按计时；箱子移走后自动结束。
+    this.pushPlan={cx:best.cx,cy:best.cy,dir:best.dir,started:game.tickCount};
+    this.lastTarget='push-crate';
+    return {dirs:[best.dir],place:false,use:false};
+  }
+
   chooseKick(game, me, hazards) {
     if (!me.kick || me.mount || game.tickCount - (this.lastKickTick ?? -99999) < 12) return null;
     const sx=tile(me.x), sy=tile(me.y);
@@ -314,7 +366,7 @@ export class BotBrain {
           return (d.dx!==0&&ey===bomb.ty&&Math.sign(ex-bomb.tx)===d.dx&&Math.abs(ex-bomb.tx)<=travel+1)
             ||(d.dy!==0&&ex===bomb.tx&&Math.sign(ey-bomb.ty)===d.dy&&Math.abs(ey-bomb.ty)<=travel+1);
         });
-        const score=(threatensMe?16:0)+(hitEnemy?14:0)+(towardEnemy?8:0)+Math.min(4,travel)-Math.abs(ax-sx)-Math.abs(ay-sy)*0.01;
+        const score=(threatensMe?16:0)+(hitEnemy?14:0)+(towardEnemy?8:0)+Math.min(4,travel)-(Math.abs(ax-sx)+Math.abs(ay-sy));
         if(!chosen||score>chosen.score) chosen={ax,ay,dir:d.dir,score};
       }
       if(!chosen||chosen.score<8) continue;
