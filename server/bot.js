@@ -1,262 +1,371 @@
-// Bot AI：危险图 + BFS 寻路的状态机
-// 优先级：逃命 > 放泡（确认有逃生路线）> 捡道具 / 找炸点 / 追人
+// Advanced Bot AI for tpoisonooo/BnB.
+// Replaces only server/bot.js. Game rules, lobby, rendering and assets stay upstream.
+// Planner: time-expanded search, chain-reaction prediction, tactical scoring and safe bomb placement.
 
 import { TILE, COLS, ROWS, EMPTY, isSoft } from './map.js';
-import { computeFlameCells, BOMB_FUSE_TICKS, ROUND_TICKS, TICK_RATE, DT } from './game.js';
+import {
+  computeFlameCells, BOMB_FUSE_TICKS, EXPLOSION_TICKS, ROUND_TICKS, TICK_RATE, DT,
+} from './game.js';
 
-const tile = (v) => Math.floor(v / TILE);
+const DIRS = [
+  { dx: 1, dy: 0, dir: 'right' },
+  { dx: -1, dy: 0, dir: 'left' },
+  { dx: 0, dy: 1, dir: 'down' },
+  { dx: 0, dy: -1, dir: 'up' },
+];
+const tile = n => Math.floor(n / TILE);
 const key = (x, y) => `${x},${y}`;
-const DIRS4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-
-// 所有未爆水泡未来的火焰覆盖（软危险：可以穿过，但不能停留）
-// 遥控水泡不会自行爆炸，不计入危险（由持有者的引爆逻辑单独处理）
-export function flameDangerMap(game) {
-  const danger = new Set();
-  for (const b of game.bombs.values()) {
-    if (b.remote) continue;
-    for (const [x, y] of computeFlameCells(game.grid, b.tx, b.ty, b.range)) danger.add(key(x, y));
-  }
-  return danger;
-}
-
-// 正在爆炸的格子（硬危险：绝不踏入）
-export function explosionSet(game) {
-  const set = new Set();
-  for (const e of game.explosions) for (const [x, y] of e.cells) set.add(key(x, y));
-  return set;
-}
+const center = n => n * TILE + TILE / 2;
+const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
 
 export class BotBrain {
-  constructor(id) {
+  constructor(id, { skill = 5 } = {}) {
     this.id = id;
-    this.path = [];      // 剩余路径（格坐标，不含当前格）
-    this.lastX = 0;
-    this.lastY = 0;
-    this.stuck = 0;
-    this.escape = false; // 当前路径是否为逃生路径（逃生路径允许穿过未来火焰格）
-    this._wp = null;     // followPath 正在走向的路径点标识
-    this._nextThinkTick = 0; // 下一次主动战术决策时间（游戏 tick）
-    this._intentPause = 0;   // 到达目标后的短暂停顿，避免机械地连续变向
-    this._lastDirs = [];     // 保留上一帧方向，减少无意义的抖动
+    this.skill = clamp(skill, 1, 5);
+    this.path = [];
+    this.lastPos = null;
+    this.stuckTicks = 0;
+    this.lastPlanTick = -999;
+    this.lastGridVer = -1;
+    this.lastTarget = null;
+    this.aggression = [0.18, 0.3, 0.44, 0.58, 0.7][this.skill - 1];
+    this.waitNode = null;
+    this.waitTicks = 0;
   }
 
-  // 返回 {dirs: [...], place: boolean, use: boolean}
   decide(game) {
     const me = game.players.get(this.id);
     if (!me || !me.alive) return { dirs: [], place: false, use: false };
-    // 被困时立即自救，不受拟人化思考延迟影响
     if (me.trapped) return { dirs: [], place: false, use: me.inv.needle > 0 };
-    const tx = tile(me.x);
-    const ty = tile(me.y);
-    const k = key(tx, ty);
-    const flame = flameDangerMap(game);
-    const boom = explosionSet(game);
-    const union = new Set([...flame, ...boom]);
 
-    // 自己的遥控水泡：一旦脱离其火焰范围就引爆（place = 空格语义，引擎内仲裁为引爆）
-    for (const b of game.bombs.values()) {
-      if (b.remote && b.ownerId === this.id) {
+    const x = tile(me.x), y = tile(me.y);
+    this.currentTile = [x, y];
+    const hazards = this.predictHazards(game);
+    const nowDanger = hazards.some(h => h.start <= 0 && h.end >= 0 && h.cells.has(key(x, y)));
+    const remote = [...game.bombs.values()].find(b => b.remote && b.ownerId === this.id);
+    if (remote) {
+      const blast = new Set(computeFlameCells(game.grid, remote.tx, remote.ty, remote.range).map(([a,b]) => key(a,b)));
+      if (!blast.has(key(x,y))) return { dirs: this.follow(me), place: true, use: false };
+      hazards.push({ start: 0, end: EXPLOSION_TICKS + 2, cells: blast });
+    }
+
+    this.detectStuck(me);
+    const stepTicks = Math.max(2, Math.ceil(TILE / (Math.max(72, game.effSpeed(me)) * DT)));
+    const imminentHere = hazards.some(h => h.start <= stepTicks * 2 && h.cells.has(key(x, y)));
+    const mustEscape = nowDanger || imminentHere || (this.path.length > 0 && this.pathInvalid(game, hazards));
+    if (mustEscape) {
+      this.lastGridVer = game.gridVer;
+      this.lastPlanTick = game.tickCount;
+      const escape = this.findTimedPath(game, me, hazards, (a,b,t) =>
+        t >= 8 && !this.isThreatened(hazards, a, b, t, 12) && this.mobility(game, a, b) >= 2,
+      );
+      if (escape?.length) {
+        this.path = escape;
+        this.lastTarget = 'escape';
+      } else {
+        this.path = [];
+      }
+    }
+
+    if (this.path.length) return { dirs: this.follow(me), place: false, use: false };
+
+    // Expensive tactical planning is throttled to once every 4 ticks (about 7.5 times/sec).
+    // Movement and emergency escape still update every server tick, keeping controls responsive
+    // while avoiding repeated full-map searches when no useful target is available.
+    if (game.tickCount - this.lastPlanTick < 4) {
+      return { dirs: [], place: false, use: false };
+    }
+    this.lastPlanTick = game.tickCount;
+
+    const attack = this.chooseBomb(game, me, hazards);
+    if (attack) return attack;
+
+    const objectivePath = this.chooseObjective(game, me, hazards);
+    if (objectivePath?.length) {
+      this.path = objectivePath;
+      this.lastTarget = 'objective';
+      return { dirs: this.follow(me), place: false, use: false };
+    }
+
+    const fallback = this.findTimedPath(game, me, hazards, (a,b,t) => t > 0 && this.mobility(game,a,b) >= 2);
+    this.path = fallback || [];
+    return { dirs: this.follow(me), place: false, use: false };
+  }
+
+  detectStuck(me) {
+    const pos = `${Math.round(me.x)},${Math.round(me.y)}`;
+    if (pos === this.lastPos) this.stuckTicks++;
+    else this.stuckTicks = 0;
+    this.lastPos = pos;
+    if (this.stuckTicks > Math.round(0.8 * TICK_RATE)) {
+      this.path = [];
+      this.waitNode = null;
+      this.waitTicks = 0;
+      this.stuckTicks = 0;
+      this.lastPlanTick = -999;
+    }
+  }
+
+  predictHazards(game) {
+    const bombs = [...game.bombs.values()].filter(b => !b.remote);
+    const times = new Map(bombs.map(b => [b.id, Math.max(0, b.fuse)]));
+    // A blast that reaches another bomb triggers it; repeat until the chain stabilizes.
+    let changed = true;
+    for (let pass = 0; changed && pass < bombs.length + 1; pass++) {
+      changed = false;
+      for (const b of bombs) {
+        const t = times.get(b.id);
         const cells = computeFlameCells(game.grid, b.tx, b.ty, b.range);
-        if (!cells.some(([x, y]) => x === tx && y === ty)) {
-          return { dirs: this.followPath(me), place: true, use: false };
+        for (const other of bombs) {
+          if (other.id === b.id) continue;
+          if (cells.some(([cx,cy]) => cx === other.tx && cy === other.ty) && times.get(other.id) > t) {
+            times.set(other.id, t);
+            changed = true;
+          }
         }
       }
     }
-
-    // 卡死检测：长时间没挪动就清空路径重新决策
-    if (Math.abs(me.x - this.lastX) < 1 && Math.abs(me.y - this.lastY) < 1) this.stuck++;
-    else this.stuck = 0;
-    this.lastX = me.x;
-    this.lastY = me.y;
-    if (this.stuck > Math.round(1.25 * TICK_RATE)) { // 约 1.25s 没挪动
-      this.path = [];
-      this.escape = false;
-      this.stuck = 0;
+    const out = [];
+    for (const b of bombs) {
+      const start = times.get(b.id);
+      out.push({ start, end: start + EXPLOSION_TICKS, cells: new Set(computeFlameCells(game.grid,b.tx,b.ty,b.range).map(([a,c])=>key(a,c))) });
     }
-
-    // 路径保持粘性：只在路径失效，或身处危险且无路可走时才重算逃生路。
-    // 每 tick 按当前格重算会让路径点在格子边界处提前切换，导致斜切拐弯卡进砖块
-    const invalid = this.pathInvalid(game, union, boom);
-    if (invalid || (union.has(k) && this.path.length === 0)) {
-      // 危险处理是即时反应：绝不为了“像人”而延迟躲避
-      this.path = this.bfs(game, tx, ty, (x, y) => !union.has(key(x, y)), { avoid: boom })
-        ?? this.randomStep(game, tx, ty, union);
-      this.escape = true;
-      this._intentPause = 0;
-    } else if (this.path.length === 0) {
-      // 非紧急决策按 4–9 tick 的节奏思考（约 0.13–0.30 秒）；
-      // 目标路径走完后偶尔短暂停顿，避免每帧重新选目标造成“机器抖动”。
-      if (this._intentPause > 0) {
-        this._intentPause--;
-        return { dirs: [], place: false, use: false };
-      }
-      if (game.tickCount < this._nextThinkTick) {
-        return { dirs: this._lastDirs, place: false, use: false };
-      }
-      const placed = this.tryPlace(game, me, tx, ty, flame, boom);
-      if (placed) {
-        this._nextThinkTick = game.tickCount + this.thinkTicks(game, 3, 6);
-        this._lastDirs = placed.dirs ?? [];
-        return placed;
-      }
-      // 目标寻路失败时也尝试探索，但不盲目反复随机改向
-      this.path = this.findObjective(game, me, tx, ty, union)
-        ?? this.randomStep(game, tx, ty, union)
-        ?? [];
-      this.escape = false;
-      this._nextThinkTick = game.tickCount + this.thinkTicks(game, 4, 9);
-      this._intentPause = this.path.length ? 0 : this.thinkTicks(game, 2, 5);
+    for (const e of game.explosions) {
+      out.push({ start: 0, end: Math.max(0,e.ttl), cells: new Set(e.cells.map(([a,b])=>key(a,b))) });
     }
-    const dirs = this.followPath(me);
-    this._lastDirs = dirs;
-    return { dirs, place: false, use: false };
+    return out;
   }
 
-  // 使用游戏自身随机源（若有），便于保持引擎随机行为一致；不引入额外依赖。
-  random(game) {
-    const rng = typeof game.random === 'function' ? game.random : Math.random;
-    return rng();
+  isThreatened(hazards, x, y, t, margin = 0) {
+    const k = key(x,y);
+    return hazards.some(h => h.cells.has(k) && t + margin >= h.start && t <= h.end + margin);
   }
 
-  thinkTicks(game, min, max) {
-    return min + Math.floor(this.random(game) * (max - min + 1));
-  }
-
-  // 路径是否失效：终点必须仍是安全格；途经格不能踩正爆炸的火焰、不能被新水泡堵住；
-  // 非逃生路径额外要求不穿过任何危险格
-  pathInvalid(game, union, boom) {
-    if (this.path.length === 0) return false;
-    for (const [x, y] of this.path) {
-      if (boom.has(key(x, y)) || game.bombAt(x, y)) return true;
-      if (!this.escape && union.has(key(x, y))) return true;
-    }
-    const [ex, ey] = this.path[this.path.length - 1];
-    return union.has(key(ex, ey));
-  }
-
-  // 贴软块或贴敌人时放泡，前提是存在能在引信内走完的逃生路线
-  tryPlace(game, me, tx, ty, flame, boom) {
-    let owned = 0;
-    for (const b of game.bombs.values()) if (b.ownerId === this.id) owned++;
-    if (owned >= me.maxBombs || game.bombAt(tx, ty)) return null;
-    const nearSoft = DIRS4.some(([dx, dy]) => isSoft(game.grid[ty + dy]?.[tx + dx]));
-    const nearEnemy = [...game.players.values()].some(
-      (p) => p.id !== this.id && p.alive && !p.trapped
-        && Math.abs(p.x - me.x) < TILE * 1.5 && Math.abs(p.y - me.y) < TILE * 1.5,
-    );
-    if (!nearSoft && !nearEnemy) return null;
-
-    const ownFlame = new Set(computeFlameCells(game.grid, tx, ty, me.range).map(([x, y]) => key(x, y)));
-    const soft = new Set([...flame, ...ownFlame]);
-    const escape = this.bfs(game, tx, ty, (x, y) => !soft.has(key(x, y)) && !boom.has(key(x, y)), {
-      avoid: boom,
-      blocked: new Set([key(tx, ty)]), // 放完后水泡格变实体，路径不能回穿
-    });
-    // 残局（时限过半后）逐步放松逃生要求：贴近敌人时即使没有稳妥逃生路也放泡，
-    // 以换命促成对局终结，避免 Bot 残局无限僵持
-    const desperation = game.tickCount / ROUND_TICKS;
-    const margin = BOMB_FUSE_TICKS - Math.round(0.6 * TICK_RATE) - Math.floor(desperation * 1.5 * TICK_RATE);
-    let path = escape && escape.length ? escape : null;
-    if (path && escape.length * (TILE / game.effSpeed(me) / DT) > margin) path = null;
-    if (!path && !(nearEnemy && Math.random() < Math.max(0, desperation - 0.4))) return null;
-    this.path = path ?? [];
-    this.escape = !!path;
-    // 背包有遥控器且目标是打人（而非炸软块）时放遥控水泡（use = Ctrl 语义），
-    // 脱离其火焰范围后由 decide 开头的分支引爆
-    if (nearEnemy && !nearSoft && me.inv.remote > 0) {
-      return { dirs: this.followPath(me), place: false, use: true };
-    }
-    return { dirs: this.followPath(me), place: true };
-  }
-
-  findObjective(game, me, tx, ty, danger) {
-    const items = game.items;
-    const enemies = [...game.players.values()].filter(
-      (p) => p.id !== this.id && p.alive && !p.trapped,
-    );
-    const itemGoal = (x, y) => items.some((it) => it.x === x && it.y === y);
-    const enemyGoal = (x, y) => enemies.some((e) => tile(e.x) === x && tile(e.y) === y);
-    const softGoal = (x, y) => DIRS4.some(([dx, dy]) => isSoft(game.grid[y + dy]?.[x + dx]));
-    // 追击倾向随回合推进上升，但仍会优先考虑道具与可破坏软块；
-    // 使用游戏随机源，避免同一局内 Bot 的决策节奏完全固定。
-    const progress = Math.max(0, Math.min(1, game.tickCount / ROUND_TICKS));
-    const chase = Math.min(0.18 + progress * 0.52, 0.70);
-    const pursue = enemies.length > 0 && this.random(game) < chase;
-    const tries = pursue
-      ? [enemyGoal, itemGoal, softGoal]
-      : [itemGoal, softGoal, enemyGoal];
-    for (const goal of tries) {
-      const path = this.bfs(game, tx, ty, goal, { avoid: danger });
-      if (path && path.length) return path;
-    }
-    return null;
-  }
-
-  randomStep(game, tx, ty, danger) {
-    const options = [];
-    for (const [dx, dy] of DIRS4) {
-      const x = tx + dx;
-      const y = ty + dy;
-      if (this.walkable(game, x, y) && !danger.has(key(x, y))) options.push([x, y]);
-    }
-    return options.length ? [options[Math.floor(this.random(game) * options.length)]] : [];
-  }
-
-  walkable(game, x, y) {
+  walkable(game, x, y, startX, startY) {
     if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return false;
-    if (game.grid[y][x] !== EMPTY) return false;
-    return !game.bombAt(x, y);
+    const flying = game.players.get(this.id)?.mount === 'ufo';
+    if (game.grid[y][x] !== EMPTY && !(flying && x > 0 && y > 0 && x < COLS - 1 && y < ROWS - 1)) return false;
+    const bomb = game.bombAt(x,y);
+    if (bomb && !(x === startX && y === startY)) return false;
+    return true;
   }
 
-  // BFS 最短路；avoid 中的格子不可进入也不可作终点；返回不含起点的路径，找不到返回 null
-  bfs(game, sx, sy, isGoal, { avoid = new Set(), blocked = new Set(), maxDepth = 64 } = {}) {
-    if (isGoal(sx, sy) && !avoid.has(key(sx, sy))) return [];
-    const visited = new Set([key(sx, sy), ...blocked]);
-    const queue = [[sx, sy, []]];
-    while (queue.length) {
-      const [x, y, path] = queue.shift();
-      if (path.length >= maxDepth) continue;
-      for (const [dx, dy] of DIRS4) {
-        const nx = x + dx;
-        const ny = y + dy;
-        const nk = key(nx, ny);
-        if (visited.has(nk) || !this.walkable(game, nx, ny)) continue;
-        visited.add(nk);
-        const np = [...path, [nx, ny]];
-        if (isGoal(nx, ny) && !avoid.has(nk)) return np;
-        if (!avoid.has(nk)) queue.push([nx, ny, np]);
+  // Time-expanded A*: each node is (tile, elapsed simulation ticks).
+  // Waiting is an explicit action, so a tile may become safe after a blast passes.
+  findTimedPath(game, me, hazards, goal, { block = new Set(), maxTicks = 150 } = {}) {
+    const sx = tile(me.x), sy = tile(me.y);
+    const speed = Math.max(72, game.effSpeed(me));
+    const stepTicks = Math.max(2, Math.ceil(TILE / (speed * DT)));
+    const start = { x:sx, y:sy, t:0, path:[], score:0 };
+    const queue = [start], best = new Map([[key(sx,sy)+'@0',0]]);
+    let winner = null, visited = 0;
+    while (queue.length && visited++ < 2200) {
+      queue.sort((a,b) => a.score-b.score);
+      const cur = queue.shift();
+      if (cur.t > 0 && goal(cur.x,cur.y,cur.t)) { winner = cur; break; }
+      const moves = [...DIRS, {dx:0,dy:0,dir:null}];
+      for (const m of moves) {
+        const nx=cur.x+m.dx, ny=cur.y+m.dy, nt=cur.t+stepTicks;
+        if (nt > maxTicks || block.has(key(nx,ny))) continue;
+        if (m.dir && !this.walkable(game,nx,ny,sx,sy)) continue;
+        if (!m.dir && !this.walkable(game,nx,ny,sx,sy)) continue;
+        if (this.isThreatened(hazards,nx,ny,nt,2)) continue;
+        // Also reject paths whose tile is hit during the travel interval.
+        let unsafe=false;
+        for(let t=cur.t+1;t<=nt;t+=2) if(this.isThreatened(hazards,nx,ny,t,0)){unsafe=true;break;}
+        if(unsafe) continue;
+        const nk=key(nx,ny)+'@'+nt;
+        const cost=nt + this.positionPenalty(game,nx,ny);
+        if((best.get(nk)??Infinity)<=cost) continue;
+        best.set(nk,cost);
+        queue.push({x:nx,y:ny,t:nt,path:[...cur.path,[nx,ny,m.dir?0:stepTicks]],score:cost+this.heuristic(game,nx,ny)});
       }
+    }
+    return winner?.path || null;
+  }
+
+  heuristic(game,x,y) {
+    return Math.max(0, 4-this.mobility(game,x,y))*5;
+  }
+
+  positionPenalty(game,x,y) {
+    let penalty=0;
+    if (this.mobility(game,x,y) <= 1) penalty+=18;
+    if (DIRS.some(d=>isSoft(game.grid[y+d.dy]?.[x+d.dx]))) penalty-=2;
+    return penalty;
+  }
+
+  mobility(game,x,y) {
+    let n=0;
+    for(const d of DIRS) if(this.walkable(game,x+d.dx,y+d.dy,x,y)) n++;
+    return n;
+  }
+
+  chooseBomb(game, me, hazards) {
+    let owned=0;
+    for(const b of game.bombs.values()) if(b.ownerId===this.id) owned++;
+    if(owned>=me.maxBombs || game.bombAt(tile(me.x),tile(me.y))) return null;
+    const x=tile(me.x), y=tile(me.y);
+    const enemies=[...game.players.values()].filter(p=>p.id!==this.id&&p.alive&&!p.trapped);
+    const blast=computeFlameCells(game.grid,x,y,me.range);
+    let boxCount=0, score=0;
+    for(const [bx,by] of blast) {
+      if(isSoft(game.grid[by]?.[bx])) boxCount++;
+      for(const e of enemies) {
+        const ex=tile(e.x),ey=tile(e.y);
+        if(ex===bx&&ey===by) score+=12;
+        else if(Math.abs(ex-bx)+Math.abs(ey-by)===1) score+=2.5;
+      }
+    }
+    const boxYield=[0,4,10,17,25,31][Math.min(5,boxCount)] ?? 31;
+    score += boxYield;
+    for(const e of enemies) {
+      const ex=tile(e.x),ey=tile(e.y);
+      const exits=DIRS.filter(d=>this.walkable(game,ex+d.dx,ey+d.dy,ex,ey)).length;
+      if(blast.some(([bx,by])=>Math.abs(ex-bx)+Math.abs(ey-by)<=1)) {
+        score += exits<=1?10:exits===2?4:0;
+      }
+    }
+    if(score < 4) return null;
+    const ownHazards=[...hazards,{start:BOMB_FUSE_TICKS,end:BOMB_FUSE_TICKS+EXPLOSION_TICKS,
+      cells:new Set(blast.map(([a,b])=>key(a,b)))}];
+    const safe=this.findTimedPath(game,me,ownHazards,(a,b,t)=>t>=BOMB_FUSE_TICKS-4&&!this.isThreatened(ownHazards,a,b,t,0),
+      {block:new Set([key(x,y)]),maxTicks:BOMB_FUSE_TICKS+10});
+    if(!safe?.length) return null;
+    // Expert bots prefer remote bombs against a nearby opponent when available.
+    if(enemies.length && me.inv.remote>0 && score>=9 && this.skill>=4) {
+      this.path=safe;
+      return {dirs:this.follow(me),place:false,use:true};
+    }
+    this.path=safe;
+    return {dirs:this.follow(me),place:true,use:false};
+  }
+
+  chooseObjective(game, me, hazards) {
+    const sx=tile(me.x), sy=tile(me.y);
+    const candidates=[];
+    const enemies=[...game.players.values()].filter(p=>p.id!==this.id&&p.alive&&!p.trapped);
+    const chaseWeight=this.aggression+(game.tickCount/ROUND_TICKS)*0.18;
+
+    // 高价值目标优先，但每个目标都必须单独验证可达性。
+    for(const it of (me.mount==='ufo'?[]:game.items)) {
+      const distance=Math.abs(it.x-sx)+Math.abs(it.y-sy);
+      const value=this.itemValue(it,me);
+      if(value>0) candidates.push({x:it.x,y:it.y,score:value*3.2-distance*1.15});
+    }
+
+    // 预测敌人的短时移动方向，抢占其前方可封锁的相邻格。
+    for(const enemy of enemies) {
+      const speed=Math.max(72,game.effSpeed(enemy));
+      const dir=enemy.dirs?.[enemy.dirs.length-1];
+      const lead=Math.min(10,Math.max(3,Math.ceil(TILE/(speed*DT))));
+      let ex=tile(enemy.x), ey=tile(enemy.y);
+      const advance=Math.max(0,Math.round(speed*DT*lead/TILE));
+      if(dir==='left') ex-=advance;
+      else if(dir==='right') ex+=advance;
+      else if(dir==='up') ey-=advance;
+      else if(dir==='down') ey+=advance;
+      ex=clamp(ex,1,COLS-2); ey=clamp(ey,1,ROWS-2);
+      for(const d of DIRS) {
+        const gx=ex+d.dx, gy=ey+d.dy;
+        if(!this.walkable(game,gx,gy,sx,sy)) continue;
+        const distance=Math.abs(gx-sx)+Math.abs(gy-sy);
+        const canHit=computeFlameCells(game.grid,gx,gy,me.range).some(([bx,by])=>bx===ex&&by===ey);
+        candidates.push({x:gx,y:gy,score:(canHit?11:6)*chaseWeight-distance*0.75});
+      }
+    }
+
+    // 多箱布雷点势场：偏好可覆盖多块软箱且保有活动空间的位置。
+    for(let y=1;y<ROWS-1;y++) for(let x=1;x<COLS-1;x++) {
+      if(!this.walkable(game,x,y,sx,sy)) continue;
+      let boxes=0;
+      for(const [bx,by] of computeFlameCells(game.grid,x,y,me.range)) {
+        if(isSoft(game.grid[by]?.[bx])) boxes++;
+      }
+      if(boxes===0) continue;
+      const mobility=this.mobility(game,x,y);
+      if(mobility<2) continue;
+      const distance=Math.abs(x-sx)+Math.abs(y-sy);
+      const yieldScore=boxes>=4?19:boxes===3?15:boxes===2?10:5;
+      candidates.push({x,y,score:yieldScore-distance*0.9+Math.min(3,mobility)});
+    }
+
+    candidates.sort((a,b)=>b.score-a.score);
+    const seen=new Set();
+    let checked=0;
+    // 限制每次决策的候选验证数量，避免高频战斗帧反复进行大量完整寻路。
+    for(const candidate of candidates) {
+      const k=key(candidate.x,candidate.y);
+      if(seen.has(k)) continue;
+      seen.add(k);
+      if(++checked>8) break;
+      const path=this.findTimedPath(game,me,hazards,(x,y,t)=>t>0&&x===candidate.x&&y===candidate.y,
+        {maxTicks:120});
+      if(path?.length) return path;
     }
     return null;
   }
 
-  // 沿路径下一格输出方向（取像素偏差较大的轴）
-  // 路径点必须走到格中心附近才算到达：提前转向会让碰撞盒横跨两列/两行，
-  // 在窄通道里被砖块卡住（转角辅助只能纠正 ≤12px 的偏差）。
-  // 到达判定 = 距中心 ≤3px，或某一轴的偏差符号翻转（防高速时跨过中心来回振荡）
-  followPath(me) {
-    while (this.path.length) {
-      const [nx, ny] = this.path[0];
-      const dx = nx * TILE + TILE / 2 - me.x;
-      const dy = ny * TILE + TILE / 2 - me.y;
-      const wp = `${nx},${ny}`;
-      if (this._wp !== wp) {
-        this._wp = wp;
-        this._pdx = dx;
-        this._pdy = dy;
-      }
-      const crossed = (dx !== 0 && this._pdx !== 0 && Math.sign(dx) !== Math.sign(this._pdx))
-        || (dy !== 0 && this._pdy !== 0 && Math.sign(dy) !== Math.sign(this._pdy));
-      if ((Math.abs(dx) <= 3 && Math.abs(dy) <= 3) || crossed) {
+  itemValue(it,me) {
+    const gap=(value,cap)=>Math.max(0,cap-value);
+    const values={
+      shoe:me.speed>=me.caps.speed?0:5+gap(me.speed,me.caps.speed)/24*1.4,
+      bubble:me.maxBombs>=me.caps.bombs?0:6+gap(me.maxBombs,me.caps.bombs)*2,
+      potion:me.range>=me.caps.range?0:5+gap(me.range,me.caps.range)*1.8,
+      needle:me.inv.needle>=2?0:5+(2-me.inv.needle)*1.2,
+      remote:me.inv.remote>=2?0:4+(2-me.inv.remote),
+      gremlin:me.range>=me.caps.range?0:11,
+      devil:me.speed>=me.caps.speed?0:11,
+      kick:me.kick?0:6,
+      turtle:me.mount==='turtle'?0:5,
+      owl:me.mount==='owl'?0:6,
+      pirateTurtle:me.mount==='pirateTurtle'?0:8,
+      ufo:me.mount==='ufo'?0:7,
+    };
+    return values[it.kind]??2;
+  }
+
+  pathInvalid(game,hazards) {
+    if(!this.path.length) return true;
+    const [sx,sy]=this.currentTile || [tile(this.lastX??0),tile(this.lastY??0)];
+    const me=game.players.get(this.id);
+    const stepTicks=Math.max(2,Math.ceil(TILE/(Math.max(72,game.effSpeed(me))*DT)));
+    let elapsed=0;
+    for(let i=0;i<this.path.length;i++) {
+      const [x,y,wait=0]=this.path[i];
+      elapsed += wait || stepTicks;
+      if(!this.walkable(game,x,y,sx,sy)) return true;
+      if(this.isThreatened(hazards,x,y,elapsed,2)) return true;
+    }
+    return false;
+  }
+
+  follow(me) {
+    while(this.path.length) {
+      const [x,y,wait=0]=this.path[0];
+      const dx=center(x)-me.x, dy=center(y)-me.y;
+      if(wait>0 && x===tile(me.x) && y===tile(me.y)) {
+        const node=x+','+y+','+wait;
+        if(this.waitNode!==node) {
+          this.waitNode=node;
+          this.waitTicks=wait;
+        }
+        this.waitTicks--;
+        if(this.waitTicks>0) return [];
         this.path.shift();
-        this._wp = null;
+        this.waitNode=null;
         continue;
       }
-      this._pdx = dx;
-      this._pdy = dy;
-      if (Math.abs(dx) >= Math.abs(dy)) return [dx > 0 ? 'right' : 'left'];
-      return [dy > 0 ? 'down' : 'up'];
+      if(Math.abs(dx)<=3&&Math.abs(dy)<=3) {
+        this.path.shift();
+        this.waitNode=null;
+        this.waitTicks=0;
+        continue;
+      }
+      return [Math.abs(dx)>=Math.abs(dy)?(dx>0?'right':'left'):(dy>0?'down':'up')];
     }
+    this.waitNode=null;
+    this.waitTicks=0;
     return [];
   }
 }
